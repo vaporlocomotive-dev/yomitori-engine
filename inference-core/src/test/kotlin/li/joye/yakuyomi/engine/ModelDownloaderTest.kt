@@ -648,7 +648,7 @@ class ModelDownloaderTest {
     @Test
     fun defaultManifestUrlIsPinnedToImmutableCommit() {
         assertEquals(
-            "https://raw.githubusercontent.com/hvboq/yomitori-engine/models-v6/models.json",
+            "https://raw.githubusercontent.com/vaporlocomotive-dev/yomitori-engine/models-v6/models.json",
             ModelDownloader.DEFAULT_MANIFEST_URL,
         )
         assertFalse(ModelDownloader.DEFAULT_MANIFEST_URL.contains("/main/"))

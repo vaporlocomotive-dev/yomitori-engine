@@ -1,8 +1,8 @@
 # Yomitori engine
 
-[Yomitori Android 리더](https://github.com/hvboq/Yomitori)에서 사용하는 OCR·번역·이미지 처리 엔진입니다. [Yakuyomi engine](https://github.com/joyeli/yakuyomi-engine)에서 파생되었으며, 기존 모듈 이름과 패키지 이름은 호환성을 위해 유지합니다.
+[Yomitori Android 리더](https://github.com/vaporlocomotive-dev/Yomitori)에서 사용하는 OCR·번역·이미지 처리 엔진입니다. [Yakuyomi engine](https://github.com/joyeli/yakuyomi-engine)에서 파생되었으며, 기존 모듈 이름과 패키지 이름은 호환성을 위해 유지합니다.
 
-This is the engine library for the [Yomitori Android reader](https://github.com/hvboq/Yomitori), derived from [Yakuyomi engine](https://github.com/joyeli/yakuyomi-engine). It is not the reader APK. Existing module and package names are retained.
+This is the engine library for the [Yomitori Android reader](https://github.com/vaporlocomotive-dev/Yomitori), derived from [Yakuyomi engine](https://github.com/joyeli/yakuyomi-engine). It is not the reader APK. Existing module and package names are retained.
 
 ## Pipeline
 
@@ -35,11 +35,11 @@ The caller owns source preservation, files, queues and reader integration. Resul
 ## Source and development
 
 ```sh
-git clone --recurse-submodules https://github.com/hvboq/yomitori-engine.git
+git clone --recurse-submodules https://github.com/vaporlocomotive-dev/yomitori-engine.git
 cd yomitori-engine
 ```
 
-The reader consumes this repository at `yakuyomi-engine/` through Gradle `includeBuild`. To build and validate the complete app, follow [Yomitori's build guide](https://github.com/hvboq/Yomitori/blob/main/docs/BUILDING.md). Do not replace the pinned nested submodule with an arbitrary latest version.
+The reader consumes this repository at `yakuyomi-engine/` through Gradle `includeBuild`. To build and validate the complete app, follow [Yomitori's build guide](https://github.com/vaporlocomotive-dev/Yomitori/blob/main/docs/BUILDING.md). Do not replace the pinned nested submodule with an arbitrary latest version.
 
 Useful references:
 
