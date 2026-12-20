@@ -19,10 +19,11 @@ env 覆蓋：
                     export_aot_ncnn.py 會自動從 m-i-t beta-0.3 release 下載 + 驗 sha256）
   YAKU_DET_CKPT     直接指定偵測 ckpt（預設 $YAKU_CKPT_DIR/detect-20241225.ckpt；缺檔時
                     export_dbnet_ncnn.py 會自動從 m-i-t beta-0.3 release 下載 + 驗 sha256）
-  YAKU_PNNX         pnnx 執行檔（預設 ~/.local/bin/pnnx；`pip install pnnx` 會裝這支）
+  YAKU_PNNX         pnnx 執行檔（預設優先找 PATH/venv 內的 pnnx，退回 ~/.local/bin/pnnx）
 """
 import hashlib
 import os
+import shutil
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # parity/
@@ -72,8 +73,8 @@ _ALPHABET_REPO = os.path.join(MODELS, "alphabet-all-v5.txt")
 ALPHABET = _env("YAKU_ALPHABET",
                 _ALPHABET_CKPT if os.path.exists(_ALPHABET_CKPT) else _ALPHABET_REPO)
 
-# pnnx（torch trace → ncnn 的轉換器）：`pip install pnnx` 裝進 ~/.local/bin
-PNNX = _env("YAKU_PNNX", os.path.expanduser("~/.local/bin/pnnx"))
+# pnnx（torch trace → ncnn 的轉換器）：venv 內 `pip install pnnx` 會在 PATH 上，--user 則在 ~/.local/bin
+PNNX = _env("YAKU_PNNX", shutil.which("pnnx") or os.path.expanduser("~/.local/bin/pnnx"))
 
 
 # —— 上游 ckpt 取得（三支轉換腳本共用；各腳本只留自己那顆的 url + sha256）——
