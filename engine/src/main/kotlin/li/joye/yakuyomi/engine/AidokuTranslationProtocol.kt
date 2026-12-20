@@ -452,7 +452,9 @@ internal object AidokuTranslationProtocol {
         if (finish == "length") throw outputLimit("Chat completion was truncated")
         if (finish != "stop") throw invalidResponse("Chat completion did not finish with stop")
 
-        val contentText = when (val rawContent = message.opt("content")) {
+        val rawContent = message.opt("content")
+            ?: throw invalidResponse("Missing chat completion message content")
+        val contentText = when (rawContent) {
             is String -> rawContent
             is JSONArray -> {
                 val texts = ArrayList<String>(1)

@@ -60,7 +60,7 @@ object ModelDownloader {
 
     /** 預設 manifest 位置（引擎 repo 公開後生效；reader 可覆寫成 release 資產或自架）。 */
     const val DEFAULT_MANIFEST_URL =
-        "https://raw.githubusercontent.com/hvboq/yomitori-engine/models-v6/models.json"
+        "https://raw.githubusercontent.com/vaporlocomotive-dev/yomitori-engine/models-v6/models.json"
 
     private val client = OkHttpClient.Builder()
         .addNetworkInterceptor { chain ->
