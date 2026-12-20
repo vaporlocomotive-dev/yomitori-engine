@@ -1,28 +1,37 @@
-# Desktop parity harness deps. Not shipped (the engine is pure Kotlin/NCNN).
+# Desktop parity harness & model conversion deps (Python >= 3.11).
+# Not shipped (the engine is pure Kotlin/NCNN).
 
 # ── Core — the per-stage and end-to-end parity scripts ──
 numpy
 opencv-python
-onnxruntime==1.23.0
-pillow
+onnxruntime==1.32.0
+pillow>=13.0.0          # security floor: fixes GHSA-78g4-xqwv-q3g8, CVE-2026-112891, CVE-2026-114501, etc.
 networkx        # mit_grouping: MST split
 shapely         # mit_grouping: polygon distance
 
 # ── Tests ──
 pytest          # run: pytest parity/
 
-# ── Model build (see docs/BUILD_MODELS.md) ──
-# ★ Pinned on purpose: reproducing the released weights **bit-for-bit** depends on this
-#   exact set (verified: torch 2.1.1 + pnnx 20260526 on x86 Linux reproduces the released
-#   DBNet sha256 exactly, and likewise the OCR int8 ONNX that shipped before models-v4 — OCR
-#   now ships as NCNN (export_ocr_ncnn.py); the int8 ONNX path is retired but still rebuildable
-#   as a reference). Other versions still yield numerically equivalent models — that is
-#   expected, not a failure. See docs/BUILD_MODELS.md for the criteria.
-torch==2.1.1            # export_dbnet_ncnn.py / export_aot_ncnn.py / export_ocr_onnx.py / export_ocr_ncnn.py
-torchvision==0.16.1     # export_dbnet_ncnn.py — ResNet34 backbone
-onnx==1.17.0            # quantize_ocr_int8.py — quant_pre_process
-pnnx==1.0.20260526      # torch → ncnn. pip package: provides both the module and ~/.local/bin/pnnx
-ncnn==1.0.20260526      # verification: load the exported .param/.bin and compare forward
+# ── Model build — security-patched toolchain (see docs/BUILD_MODELS.md) ──
+# Default pins use current security-patched releases and yield numerically equivalent
+# conversions within the per-model verification tolerances in docs/BUILD_MODELS.md.
+# To reproduce the historical `models-v2` / `models-v3` release weights bit-for-bit
+# (exact SHA-256), use the inline `pip install` snippet and security warning in
+# docs/BUILD_MODELS.md inside a disposable, isolated Python 3.10 environment on
+# SHA-256-verified checkpoints only.
+torch==2.15.0           # export_dbnet_ncnn.py / export_aot_ncnn.py / export_ocr_onnx.py / export_ocr_ncnn.py
+torchvision==0.29.2     # export_dbnet_ncnn.py — ResNet34 backbone
+onnx==1.23.2            # quantize_ocr_int8.py / export_cseg_ncnn.py
+pnnx==20261020          # torch → ncnn. pip package: provides both the module and `pnnx` CLI
+ncnn==1.0.20261020      # verification: load the exported .param/.bin and compare forward
 
 # ── Optional ──
-# opencc        # merge_translate_parity.py — optional s2twp post-processing
+# opencc          # merge_translate_parity.py — optional s2twp post-processing
+#
+# export_aidoku_v2_ncnn.py — optional Aidoku V2 5-model desktop conversion extras
+# (install separately when converting Aidoku V2 models; not required for routine parity):
+# coremltools     # CoreML .mlpackage inspection & macOS reference inference (no win_amd64 wheel)
+# huggingface-hub # download upstream PP-OCRv6 / Koharu RF-DETR / AOT-1024 checkpoints
+# onnx2torch      # PP-OCRv6 det/rec ONNX → PyTorch conversion
+# safetensors     # load Koharu RF-DETR & AOT-1024 `.safetensors` weights
+# rfdetr          # lazy-imported only for Koharu RF-DETR (`--only rfdetr`)

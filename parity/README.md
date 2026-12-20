@@ -17,9 +17,16 @@ and for grouping an automated cross-language assertion. See
 ## Setup
 
 ```bash
-pip install -r parity/requirements.txt    # numpy, opencv-python, onnxruntime, pillow,
-                                          # networkx, shapely  (torch/opencc only for tools)
+pip install -r parity/requirements.txt    # security-patched defaults (Python >= 3.11):
+                                          # numpy, opencv-python, onnxruntime, pillow>=13.0.0,
+                                          # networkx, shapely, torch/onnx/pnnx/ncnn
 ```
+
+> Historical bit-for-bit release weight reproduction pins (`torch==2.1.1`, `onnx==1.17.0`,
+> `ncnn==1.0.20260526`, etc. on Python 3.10) carry known unpatched CVEs and are kept inline as a
+> copy-pasteable `pip install` snippet — **install only inside a disposable, isolated environment
+> and run only on SHA-256-verified checkpoints**; see
+> [`../docs/BUILD_MODELS.md`](../docs/BUILD_MODELS.md#python-environment).
 
 All paths live in one place — **`parity/paths.py`** — and the machine-specific ones are
 **env-overridable**, so a different machine / CI / public user can run without editing scripts:
@@ -110,6 +117,10 @@ read there. Device speed and precision claims (e.g. "~23% faster than int8", "24
   sinusoidal positional encoding is fed as a second input (`in1`, T=floor(W/4)−1) instead of being traced into the graph,
   which is what made earlier attempts fail at any width other than the trace width. Verifies the 30 fixture strips and a
   width sweep against ORT fp32 (CTC text identical) and writes the JVM fixture under `engine/src/test/resources/ocr/`.
+- `export_aidoku_v2_ncnn.py` — convert and numerically verify the 5 Aidoku V2 NCNN models (`koharu_rfdetr_648`,
+  `manga_det_v03`, `manga_rec_v03`, `mask_unet_s6`, `aot_1024`) and extract static dictionary/JSON resources.
+  Requires optional desktop conversion extras noted in `parity/requirements.txt` (`coremltools`, `huggingface-hub`,
+  `onnx2torch`, `safetensors`; plus `rfdetr` for `--only rfdetr`).
 - `compare_inpaint.py` — inpaint model × method comparison + timing; verifies the shipped AOT-GAN removal.
 - `seg_validate.py` — inspect the detector's `seg` stroke mask at thresholds.
 - `emit_grouping_fixture.py` — generate the Kotlin grouping test fixture (see below).

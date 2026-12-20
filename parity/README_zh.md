@@ -13,9 +13,15 @@
 ## 設定
 
 ```bash
-pip install -r parity/requirements.txt    # numpy, opencv-python, onnxruntime, pillow,
-                                          # networkx, shapely（torch/opencc 只給工具用）
+pip install -r parity/requirements.txt    # 安全修補後的預設依賴（Python >= 3.11）：
+                                          # numpy, opencv-python, onnxruntime, pillow>=13.0.0,
+                                          # networkx, shapely, torch/onnx/pnnx/ncnn
 ```
+
+> 若需逐位元（SHA-256 完全一致）重現既有發行的權重，歷史舊版釘選（Python 3.10 下的 `torch==2.1.1`、
+> `onnx==1.17.0`、`ncnn==1.0.20260526` 等）含已知未修補 CVE，僅以行內 `pip install` 指令片段記錄——
+> **僅限於一次性隔離環境中、且僅對經驗證 SHA-256 的信任 checkpoint 執行**；見
+> [`../docs/BUILD_MODELS_zh.md`](../docs/BUILD_MODELS_zh.md#python-環境)。
 
 所有路徑集中在一處——**`parity/paths.py`**——而且跟機器有關的那些都**可用環境變數覆蓋**，
 換機器 / CI / 公開後別人不用改腳本就能跑：
@@ -97,6 +103,7 @@ python3 parity/ocr_parity.py                      # 退役的 int8 vs fp32：印
   與一組寬度掃描（CTC 文字相同），並把 JVM fixture 寫到 `engine/src/test/resources/ocr/`。
 - `export_dbnet_ncnn.py`——從上游 ckpt 產出出貨的 DBNet 偵測器 NCNN 檔（`dbnet_detect.ncnn.param`/`.bin`）。
 - `export_aot_ncnn.py`——從上游 ckpt 產出出貨的 AOT-GAN 去字 NCNN 檔（`mit_aot_fixed512.ncnn.param`/`.bin`）。
+- `export_aidoku_v2_ncnn.py`——轉換並數值驗證 5 顆 Aidoku V2 NCNN 模型（`koharu_rfdetr_648`、`manga_det_v03`、`manga_rec_v03`、`mask_unet_s6`、`aot_1024`）並萃取字典／JSON 靜態資源；需另裝 `parity/requirements.txt` 註記的選配桌面轉檔套件（`coremltools`、`huggingface-hub`、`onnx2torch`、`safetensors`，以及 `--only rfdetr` 用的 `rfdetr`）。
 - `compare_inpaint.py`——去字模型×方法比較 + 計時；驗證出貨的 AOT-GAN 去字。
 - `seg_validate.py`——在不同閾值下檢視偵測器的 `seg` 筆畫遮罩。
 - `emit_grouping_fixture.py`——產生 Kotlin 分組測試 fixture（見下）。
