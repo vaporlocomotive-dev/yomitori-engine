@@ -28,7 +28,7 @@
 
 真正該看的判準是行為面的，而且只要你把 release 權重給它比對，腳本就會跑：對真頁比對，`out0` 在 s=512 與 s=768 **皆逐位元相同**（`np.array_equal` 為真、max|d| = 0.0）。
 
-**「逐位元」這件事綁在釘住的版本上。** 上面 DBNet 的結果，成立於 torch 2.1.1 + pnnx 1.0.20260526、x86 Linux。換版本大概率會退化成「數值等價但非逐位元相同」——**那是預期，不是失敗**，這種情況請改用各模型段落列的容差來判斷。
+**「逐位元」這件事綁在當時釘住的舊版工具鏈上。** 上面 DBNet 的結果，成立於 torch 2.1.1 + pnnx 20260526、x86 Linux（舊版重現指令見下方 [Python 環境](#python-環境)）。換用較新版本——包含 `parity/requirements.txt` 預設的安全修補版——大概率會退化成「數值等價但非逐位元相同」——**那是預期，不是失敗**，這種情況請改用各模型段落列的容差來判斷。
 
 ## 前置
 
@@ -38,20 +38,30 @@
 pip install -r parity/requirements.txt
 ```
 
-該檔的「模型重建」區段是**刻意釘死版本**的——逐位元重現就是綁這一組：
+預設的 `parity/requirements.txt`（需 Python >= 3.11）釘住已完成**安全修補**的穩定版本，供日常模型轉檔與 parity 驗證使用（產出數值等價模型）：
 
-| 套件 | 版本 | 誰要用 |
-|---|---|---|
-| torch | 2.1.1 | 三條路徑都要 |
-| torchvision | 0.16.1 | DBNet——ResNet34 backbone |
-| onnx | 1.17.0 | OCR——只有退役的 int8 路徑（`quantize_ocr_int8.py`）用 |
-| onnxruntime | 1.23.0 | OCR——跑 NCNN 轉檔拿來驗證的 fp32 ONNX 參考（以及退役的 int8 路徑） |
-| pnnx | 1.0.20260526 | torch → ncnn |
-| ncnn | 1.0.20260526 | 驗證：載入產出、比對 forward |
+| 套件 | 預設（`parity/requirements.txt`） | 舊版逐位元重現 | 誰要用 |
+|---|---|---|---|
+| torch | 2.16.0 | 2.1.1 | 三條路徑都要 |
+| torchvision | 0.29.2 | 0.16.1 | DBNet——ResNet34 backbone |
+| onnx | 1.24.0 | 1.17.0 | OCR（`quantize_ocr_int8.py`）與夜讀 `cseg`（`export_cseg_ncnn.py`） |
+| onnxruntime | 1.32.0 | 1.23.0 | OCR——跑 NCNN 轉檔拿來驗證的 fp32 ONNX 參考（以及退役的 int8 路徑） |
+| pnnx | 20261020 | 20260526 | torch → ncnn |
+| ncnn | 1.0.20261020 | 1.0.20260526 | 驗證：載入產出、比對 forward |
+| pillow | >=13.0.0 | 不釘選（Python 3.10 下為 <13） | parity 疊圖、排版與匯出測試頁載入（安全下限修補 `GHSA-78g4-xqwv-q3g8`、`CVE-2026-112891`、`CVE-2026-114501` 等） |
 
-實測環境：Python 3.10.12 / numpy 1.26.4 / opencv 4.11、x86 Linux（WSL2）。
+> **Aidoku V2 五模型轉檔（`parity/export_aidoku_v2_ncnn.py`）：**
+> 轉換 Aidoku V2 模型時會額外使用桌面專用的選配套件（`coremltools`、`huggingface-hub`、`onnx2torch`、`safetensors`，以及 `--only rfdetr` 用的 `rfdetr`），已列於 `parity/requirements.txt` 的 `# ── Optional ──` 區段，避免影響日常跨平台 parity 安裝。
 
-**pnnx 是 pip 套件，不是要自己編的外部 binary。** `pip install pnnx` 會同時給你 Python module（`import pnnx`，AOT 腳本用）與 `~/.local/bin/pnnx` 這支 console script（DBNet 與 OCR 腳本以 subprocess 呼叫）。裝到別的地方就用 `YAKU_PNNX` 指過去。
+> **逐位元 SHA-256 重現（舊版 `models-v2` / `models-v3`）安全警告：**
+> 逐位元重現當初實測於 Python 3.10.12 / numpy 1.26.4（`numpy<2`）/ opencv 4.11（`opencv-python<5`）、x86 Linux（WSL2）。由於該組舊版固定釘選含有已知未修補的 Critical/High 漏洞（`torch==2.1.1`：`CVE-2025-32434`、`CVE-2026-24747`；`onnx==1.17.0`：`CVE-2026-49114`、`CVE-2026-27489`、`CVE-2026-28500`、`CVE-2026-34445`；`ncnn==1.0.20260526`：`CVE-2026-50144`），為避免額外的 `*requirements*.txt` 觸發安全掃描警報，本專案僅將舊版釘選記載於本文件而非另存 requirements 檔。若需稽核舊版逐位元 SHA-256，**請僅在一次性隔離的 Python 3.10 虛擬環境或容器中執行以下安裝，且僅對通過 SHA-256 雜湊驗證的信任 checkpoint 執行**（`parity/paths.py:fetch()`）：
+>
+> ```bash
+> pip install 'numpy<2' 'opencv-python<5' onnxruntime==1.23.0 pillow networkx shapely pytest \
+>   torch==2.1.1 torchvision==0.16.1 onnx==1.17.0 pnnx==20260526 ncnn==1.0.20260526
+> ```
+
+**pnnx 是 pip 套件，不是要自己編的外部 binary。** `pip install pnnx` 會同時給你 Python module（`import pnnx`，AOT 腳本用）與 `venv/bin/pnnx`（`--user` 安裝則在 `~/.local/bin/pnnx`；DBNet、OCR 與 cseg 腳本以 subprocess 呼叫）。裝到別的地方就用 `YAKU_PNNX` 指過去。
 
 ### 上游 clone
 
