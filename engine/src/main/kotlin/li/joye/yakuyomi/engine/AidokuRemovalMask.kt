@@ -15,7 +15,7 @@ import kotlin.math.round
 /**
  * Port of Aidoku V2 Stage S6 (`PipelineLineEnds.swift` + `PipelineMaskNet.swift` + `PipelineRemovalMask.swift`).
  *
- * - Refines each line's along-axis ends using `PipelineLineEndsForest.json` + `PipelineLineEnds.json`.
+ * - Refines each line's along-axis ends using `PipelineWeights.bin` (`lineEnds`) + `PipelineLineEnds.json`.
  * - Runs the 6-channel per-block glyph segmentation U-Net (`mask_unet_s6.ncnn.{param,bin}`) on ROI crops
  *   read directly from [AnalysisRgb.bitmap] (zero full-page RGBA allocation).
  * - Applies `threshold = 0.31f` inside the block `gate` and `spare` protection for kept lines inside
@@ -41,30 +41,6 @@ internal object AidokuRemovalMask {
     const val MASK_UNET_TARGET_THICKNESS = 64.0
     const val MASK_UNET_ALIGN = 8
     const val MASK_UNET_CHANNELS = 6
-
-    internal class StyleForest(
-        val base: Double,
-        val rate: Double,
-        val roots: IntArray,
-        val feature: IntArray,
-        val threshold: DoubleArray,
-        val left: IntArray,
-        val right: IntArray,
-        val value: DoubleArray,
-    ) {
-        fun logit(x: DoubleArray): Double {
-            var z = base
-            for (root in roots) {
-                var node = root
-                while (left[node] >= 0) {
-                    val xf = x[feature[node]].toFloat().toDouble()
-                    node = if (xf <= threshold[node]) left[node] else right[node]
-                }
-                z += rate * value[node]
-            }
-            return z
-        }
-    }
 
     internal class ClassifierTree(
         val f: IntArray,
@@ -94,19 +70,8 @@ internal object AidokuRemovalMask {
         }
     }
 
-    internal val sharedLineEndsForest: StyleForest? by lazy {
-        val json = AidokuResources.readJsonObject("PipelineLineEndsForest") ?: return@lazy null
-        StyleForest(
-            base = json.getDouble("base"),
-            rate = json.getDouble("rate"),
-            roots = json.getJSONArray("roots").toIntArray(),
-            feature = json.getJSONArray("feature").toIntArray(),
-            threshold = json.getJSONArray("threshold").toDoubleArray(),
-            left = json.getJSONArray("left").toIntArray(),
-            right = json.getJSONArray("right").toIntArray(),
-            value = json.getJSONArray("value").toDoubleArray(),
-        )
-    }
+    internal val sharedLineEndsForest: AidokuStyleForest?
+        get() = AidokuWeightFile.tables.lineEnds
 
     internal val sharedLineEndClassifier: LineEndClassifier? by lazy {
         val json = AidokuResources.readJsonObject("PipelineLineEnds") ?: return@lazy null
@@ -723,7 +688,8 @@ internal object AidokuRemovalMask {
 
     internal fun dilateByteMask(mask: ByteArray, w: Int, h: Int, r: Int) {
         if (r <= 0 || w <= 0 || h <= 0) return
-        val horiz = ByteArray(w * h)
+        // Stream horizontal dilation in-place using a single-row buffer to avoid a full-page allocation.
+        val rowTmp = ByteArray(w)
         for (y in 0 until h) {
             val rowOff = y * w
             var last = -1 - r
@@ -733,15 +699,17 @@ internal object AidokuRemovalMask {
             for (x in 0 until w) {
                 val ahead = x + r
                 if (ahead < w && mask[rowOff + ahead].toInt() != 0) last = ahead
-                if (last >= x - r) horiz[rowOff + x] = 1
+                rowTmp[x] = if (last >= x - r) 1 else 0
             }
+            System.arraycopy(rowTmp, 0, mask, rowOff, w)
         }
+        // Vertical pass runs in-place because r >= 1 ensures ahead = y + r always reads untouched rows.
         val lastRow = IntArray(w) { -1 - r }
         val preLimit = min(h, r)
         for (y in 0 until preLimit) {
             val rowOff = y * w
             for (x in 0 until w) {
-                if (horiz[rowOff + x].toInt() != 0) lastRow[x] = y
+                if (mask[rowOff + x].toInt() != 0) lastRow[x] = y
             }
         }
         for (y in 0 until h) {
@@ -749,7 +717,7 @@ internal object AidokuRemovalMask {
             if (ahead < h) {
                 val aheadOff = ahead * w
                 for (x in 0 until w) {
-                    if (horiz[aheadOff + x].toInt() != 0) lastRow[x] = ahead
+                    if (mask[aheadOff + x].toInt() != 0) lastRow[x] = ahead
                 }
             }
             val thresholdY = y - r
@@ -1003,7 +971,7 @@ internal object AidokuRemovalMask {
         pageW: Int,
         pageH: Int,
         regions: List<AidokuLayoutRegion>,
-        forest: StyleForest,
+        forest: AidokuStyleForest,
         classifier: LineEndClassifier?,
     ): AidokuLine {
         val offsets = predictLineEndOffsets(line, bitmap, pageW, pageH, regions, forest, classifier)
@@ -1037,7 +1005,7 @@ internal object AidokuRemovalMask {
         pageW: Int,
         pageH: Int,
         regions: List<AidokuLayoutRegion>,
-        forest: StyleForest,
+        forest: AidokuStyleForest,
         classifier: LineEndClassifier?,
     ): Pair<Double, Double>? {
         val b = line.bounds

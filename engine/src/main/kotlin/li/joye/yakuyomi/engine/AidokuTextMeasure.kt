@@ -358,7 +358,7 @@ internal class AidokuMeasuredText(
                 var start = 0
                 if (
                     fill && current.isNotEmpty() &&
-                    (word.width > limit(lines.size) || current.count { it != ' ' } < 2)
+                    (word.width > limit(lines.size) || textClusters(current).count { it != " " } < 2)
                 ) {
                     var end = 0
                     while (end < word.characters.size && width + spaceWidth + word.offsets[end + 1] <= limit(lines.size)) {

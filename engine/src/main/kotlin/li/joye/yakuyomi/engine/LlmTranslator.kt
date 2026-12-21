@@ -12,6 +12,7 @@ import kotlin.math.ceil
 import kotlin.math.max
 import li.joye.yakuyomi.engine.promptoptions.UNSUPPORTED
 import li.joye.yakuyomi.engine.promptoptions.fromTranslator
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,6 +24,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /** The engine owns page retries. OkHttp must not independently resend a submitted translation. */
@@ -66,11 +68,13 @@ class LlmTranslator(
             else -> null
         }
 
+    private val anyThinking = cfg.thinking || cfg.fallback?.thinking == true
+
     private val client = OkHttpClient.Builder()
         .addNetworkInterceptor { chain -> chain.proceed(chain.request()).withBounded503RetryAfter() }
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .callTimeout(150, TimeUnit.SECONDS)
+        .readTimeout(if (anyThinking) 300L else 120L, TimeUnit.SECONDS)
+        .callTimeout(if (anyThinking) 330L else 150L, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
@@ -178,8 +182,14 @@ class LlmTranslator(
                 val chunks = planTranslationChunks(queries)
                 if (chunks.size == 1) {
                     val messages = buildMessages(queries, options, readingsByRegion)
-                    val (raw, usage) = executeWithRetryAndFallback { endpoint, model, key, params, seed ->
-                        requestOnce(endpoint, messages, model, if (seed > 0) params + ("seed" to seed) else params, key)
+                    val (raw, usage) = executeWithRetryAndFallback { ctx ->
+                        requestOnce(
+                            ctx.endpoint,
+                            messages,
+                            ctx.model,
+                            if (ctx.seed > 0) ctx.params + ("seed" to ctx.seed) else ctx.params,
+                            ctx.key,
+                        )
                     }
                     val translations = parseClassifiedTranslations(
                         raw = raw,
@@ -200,8 +210,14 @@ class LlmTranslator(
                                     emptyList()
                                 }
                                 val messages = buildMessages(subQ, options, subR)
-                                val (raw, usage) = executeWithRetryAndFallback { endpoint, model, key, params, seed ->
-                                    requestOnce(endpoint, messages, model, if (seed > 0) params + ("seed" to seed) else params, key)
+                                val (raw, usage) = executeWithRetryAndFallback { ctx ->
+                                    requestOnce(
+                                        ctx.endpoint,
+                                        messages,
+                                        ctx.model,
+                                        if (ctx.seed > 0) ctx.params + ("seed" to ctx.seed) else ctx.params,
+                                        ctx.key,
+                                    )
                                 }
                                 val translations = parseClassifiedTranslations(
                                     raw = raw,
@@ -250,6 +266,8 @@ class LlmTranslator(
         filtersBackground: Boolean = true,
         collectsTerms: Boolean = false,
         customInstructions: String = AidokuTranslationProtocol.DEFAULT_INSTRUCTIONS,
+        glossary: AidokuGlossary? = null,
+        manualGlossary: Map<String, String> = emptyMap(),
     ): AidokuPageTranslateResult {
         if (segments.isEmpty()) return AidokuPageTranslateResult(emptyList())
         return try {
@@ -261,36 +279,43 @@ class LlmTranslator(
                         async {
                             val sub = segments.subList(range.first, range.last + 1)
                             val expectedIds = sub.map { it.id }
-                            executeWithRetryAndFallback { endpoint, model, key, params, seed ->
-                                val temp = (params["temperature"] as? Number)?.toDouble()
-                                val thinking = params.keys.any { it in THINKING_KEYS }
-                                val providerId = endpoint.host.lowercase().let { if (it == "api.openai.com") "openai" else cfg.provider }
+                            val chunkGlossaryText = buildChunkGlossaryText(
+                                chunkTexts = sub.map { it.text },
+                                glossary = glossary,
+                                manualGlossary = manualGlossary,
+                                fallbackGlossaryText = glossaryText,
+                            )
+                            executeWithRetryAndFallback(aidokuMode = true) { ctx ->
+                                val providerId = ctx.endpoint.host.lowercase(Locale.ROOT).let {
+                                    if (it == "api.openai.com") "openai" else ctx.provider
+                                }
                                 val json = AidokuTranslationProtocol.buildRequestJson(
-                                    model = model,
+                                    model = ctx.model,
                                     provider = providerId,
-                                    apiProtocol = cfg.apiProtocol,
+                                    apiProtocol = ctx.apiProtocol,
                                     sourceLanguage = sourceLanguage,
                                     targetLanguage = targetLanguage,
                                     segments = sub,
-                                    temperature = temp,
-                                    thinking = thinking,
-                                    samplingSeed = seed,
+                                    temperature = ctx.temperature,
+                                    thinking = ctx.thinking,
+                                    samplingSeed = ctx.seed,
                                     imageBase64Jpeg = imageBase64Jpeg,
                                     filtersSFX = filtersSFX,
                                     filtersBackground = filtersBackground,
                                     collectsTerms = collectsTerms,
-                                    glossaryText = glossaryText,
+                                    glossaryText = chunkGlossaryText,
                                     customInstructions = customInstructions,
+                                    omitReasoning = ctx.omitReasoning,
                                 )
                                 val req = Request.Builder()
-                                    .url(endpoint)
-                                    .apply { if (key.isNotBlank()) header("Authorization", "Bearer $key") }
+                                    .url(ctx.endpoint)
+                                    .apply { if (ctx.key.isNotBlank()) header("Authorization", "Bearer ${ctx.key}") }
                                     .post(TranslationPostBody(json.encodeUtf8()))
                                     .build()
                                 val raw = client.executeBounded(req)
                                 val parsed = AidokuTranslationProtocol.parseResponse(
                                     responseBody = raw,
-                                    apiProtocol = cfg.apiProtocol,
+                                    apiProtocol = ctx.apiProtocol,
                                     expectedSegmentIds = expectedIds,
                                     classifiesRole = filtersSFX || filtersBackground,
                                     collectsTerms = collectsTerms,
@@ -453,13 +478,28 @@ class LlmTranslator(
      * **脫掉思考參數重送一次**。代價＝該次請求用該模型的預設思考行為（可能較慢/較貴），
      * 但「能翻」遠優於「整章 400」。純參數協商、不改語意；只重試一次、避免無限退讓。
      */
+    private data class AttemptContext(
+        val endpoint: okhttp3.HttpUrl,
+        val provider: String,
+        val model: String,
+        val key: String,
+        val params: Map<String, Any>,
+        val seed: Int,
+        val temperature: Double,
+        val thinking: Boolean,
+        val apiProtocol: String,
+        val omitReasoning: Boolean = false,
+    )
+
     private suspend fun <T> executeWithRetryAndFallback(
-        call: suspend (endpoint: okhttp3.HttpUrl, model: String, key: String, params: Map<String, Any>, seed: Int) -> Pair<T, Usage?>,
+        aidokuMode: Boolean = false,
+        call: suspend (AttemptContext) -> Pair<T, Usage?>,
     ): Pair<T, Usage?> {
         val primaryUrl = LlmProviders.validateLlmEndpointUrl(cfg.apiBase, cfg.provider, apiKey.isNotBlank())
         val primaryModel = LlmProviders.migrateModel(cfg.provider, cfg.model).trim()
+        val primaryProtocol = cfg.apiProtocol.ifBlank { "chat_completions" }
         val fb = cfg.fallback
-        if (cfg.retryCount <= 0 && fb == null) {
+        if (!aidokuMode && cfg.retryCount <= 0 && fb == null) {
             return withTranslationRequestFailure {
                 val key = "${primaryUrl.scheme}://${primaryUrl.host}:${primaryUrl.port}${primaryUrl.encodedPath}|${cfg.provider}|$primaryModel|${cfg.thinking}"
                 var params = LlmProviders.requestParams(cfg.provider, primaryModel, cfg.thinking, cfg.temperature)
@@ -467,13 +507,37 @@ class LlmTranslator(
                 var triedWithoutThinking = false
                 val result = retryTransientTranslationRequest {
                     try {
-                        call(primaryUrl, primaryModel, apiKey, params, 0)
+                        call(
+                            AttemptContext(
+                                endpoint = primaryUrl,
+                                provider = cfg.provider,
+                                model = primaryModel,
+                                key = apiKey,
+                                params = params,
+                                seed = 0,
+                                temperature = cfg.temperature,
+                                thinking = cfg.thinking,
+                                apiProtocol = primaryProtocol,
+                            ),
+                        )
                     } catch (e: HttpStatusFailure) {
                         if (!e.thinkingRejected || params.keys.none { it in THINKING_KEYS }) throw e
                         params = params - THINKING_KEYS
                         triedWithoutThinking = true
                         runCatching { Log.w(TAG, "Thinking parameter rejected; retrying without it") }
-                        call(primaryUrl, primaryModel, apiKey, params, 0)
+                        call(
+                            AttemptContext(
+                                endpoint = primaryUrl,
+                                provider = cfg.provider,
+                                model = primaryModel,
+                                key = apiKey,
+                                params = params,
+                                seed = 0,
+                                temperature = cfg.temperature,
+                                thinking = cfg.thinking,
+                                apiProtocol = primaryProtocol,
+                            ),
+                        )
                     }
                 }
                 if (triedWithoutThinking) rememberThinkingRejected(key)
@@ -488,48 +552,111 @@ class LlmTranslator(
             keyStr: String,
             temperature: Double,
             thinking: Boolean,
+            apiProtocol: String,
             maxRetries: Int,
+            autoSeedRetryOnUnusable: Boolean,
         ): Pair<T, Usage?> {
             val url = LlmProviders.validateLlmEndpointUrl(apiBase, provider, keyStr.isNotBlank())
             val model = LlmProviders.migrateModel(provider, rawModel).trim()
+            val isOpenAiHost = url.host.equals("api.openai.com", ignoreCase = true) ||
+                provider.equals("openai", ignoreCase = true)
             val cacheKey = "${url.scheme}://${url.host}:${url.port}${url.encodedPath}|$provider|$model|$thinking"
-            var params = LlmProviders.requestParams(provider, model, thinking, temperature)
-            if (isThinkingRejected(cacheKey)) params = params - THINKING_KEYS
+            var activeThinking = thinking
+            var omitReasoning = false
+            var params = LlmProviders.requestParams(provider, model, activeThinking, temperature)
+            if (isThinkingRejected(cacheKey)) {
+                if (aidokuMode) {
+                    activeThinking = false
+                    omitReasoning = true
+                    params = LlmProviders.requestParams(provider, model, false, temperature)
+                } else {
+                    params = params - THINKING_KEYS
+                }
+            }
             var seed = 0
             var retryIdx = 0
+            val effectiveMaxRetries = if (autoSeedRetryOnUnusable) maxOf(maxRetries, 1) else maxRetries
             while (true) {
                 try {
                     return withTranslationRequestFailure {
                         try {
-                            call(url, model, keyStr, params, seed)
+                            call(
+                                AttemptContext(
+                                    endpoint = url,
+                                    provider = provider,
+                                    model = model,
+                                    key = keyStr,
+                                    params = params,
+                                    seed = seed,
+                                    temperature = temperature,
+                                    thinking = activeThinking,
+                                    apiProtocol = apiProtocol,
+                                    omitReasoning = omitReasoning,
+                                ),
+                            )
                         } catch (e: HttpStatusFailure) {
-                            if (!e.thinkingRejected || params.keys.none { it in THINKING_KEYS }) throw e
-                            params = params - THINKING_KEYS
+                            val canStripThinking = if (aidokuMode) {
+                                !omitReasoning && (activeThinking || isOpenAiHost)
+                            } else {
+                                params.keys.any { it in THINKING_KEYS }
+                            }
+                            if (!e.thinkingRejected || !canStripThinking) throw e
+                            if (aidokuMode) {
+                                activeThinking = false
+                                omitReasoning = true
+                                params = LlmProviders.requestParams(provider, model, false, temperature)
+                            } else {
+                                params = params - THINKING_KEYS
+                            }
                             rememberThinkingRejected(cacheKey)
                             runCatching { Log.w(TAG, "Thinking parameter rejected; retrying without it") }
-                            call(url, model, keyStr, params, seed)
+                            call(
+                                AttemptContext(
+                                    endpoint = url,
+                                    provider = provider,
+                                    model = model,
+                                    key = keyStr,
+                                    params = params,
+                                    seed = seed,
+                                    temperature = temperature,
+                                    thinking = activeThinking,
+                                    apiProtocol = apiProtocol,
+                                    omitReasoning = omitReasoning,
+                                ),
+                            )
                         }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (err: Exception) {
-                    val retryable = isUnusableReplyFailure(err) || isServerOrNetworkFailure(err)
-                    if (!retryable || retryIdx >= maxRetries) throw err
+                    val unusable = isUnusableReplyFailure(err)
+                    val transient = isServerOrNetworkFailure(err)
+                    val allowAutoSeedRetry = autoSeedRetryOnUnusable && maxRetries == 0 && unusable && retryIdx == 0
+                    val canRetry = when {
+                        aidokuMode && maxRetries == 0 -> allowAutoSeedRetry
+                        else -> (unusable || transient) && retryIdx < effectiveMaxRetries
+                    }
+                    if (!canRetry) throw err
                     seed += 1
-                    if (!isUnusableReplyFailure(err)) {
-                        val cause = translationFailureCause(err)
-                        val waitMs = if (cause is HttpStatusFailure && cause.retryAfterMillis > 0L) {
-                            cause.retryAfterMillis.coerceIn(1000L, 10_000L)
+                    if (!unusable) {
+                        val waitMs = if (aidokuMode) {
+                            aidokuRetryDelayMs(err, retryIdx)
                         } else {
-                            1000L
+                            val cause = translationFailureCause(err)
+                            if (cause is HttpStatusFailure && cause.retryAfterMillis > 0L) {
+                                cause.retryAfterMillis.coerceIn(1000L, 10_000L)
+                            } else {
+                                1000L
+                            }
                         }
-                        delay(waitMs)
+                        if (waitMs > 0L) delay(waitMs)
                     }
                     retryIdx++
                 }
             }
         }
 
+        val primaryRetries = cfg.retryCount.coerceAtLeast(0)
         return try {
             attemptModel(
                 provider = cfg.provider,
@@ -538,15 +665,26 @@ class LlmTranslator(
                 keyStr = apiKey,
                 temperature = cfg.temperature,
                 thinking = cfg.thinking,
-                maxRetries = cfg.retryCount.coerceAtLeast(0),
+                apiProtocol = primaryProtocol,
+                maxRetries = primaryRetries,
+                autoSeedRetryOnUnusable = aidokuMode && primaryRetries == 0 && fb == null,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (err: Exception) {
             if (fb == null || !(isUnusableReplyFailure(err) || isServerOrNetworkFailure(err))) throw err
-            val fbKey = fallbackApiKey ?: apiKey
             val fbPreset = LlmProviders.byId(fb.provider)
-            val fbBase = LlmProviders.chatUrlOf(fbPreset, fb.apiBase)
+            val fbProtocol = fb.apiProtocol.ifBlank { "chat_completions" }
+            val fbBase = LlmProviders.endpointUrlOf(fbPreset, fb.apiBase, fbProtocol)
+            val primaryPreset = LlmProviders.byId(cfg.provider)
+            val primaryBase = LlmProviders.endpointUrlOf(primaryPreset, cfg.apiBase, primaryProtocol)
+            val primaryUrl = primaryBase.toHttpUrlOrNull()
+            val fbUrl = fbBase.toHttpUrlOrNull()
+            val sameOrigin = primaryUrl != null && fbUrl != null &&
+                primaryUrl.scheme == fbUrl.scheme &&
+                primaryUrl.host == fbUrl.host &&
+                primaryUrl.port == fbUrl.port
+            val fbKey = fallbackApiKey ?: if (sameOrigin) apiKey else ""
             attemptModel(
                 provider = fbPreset.id,
                 apiBase = fbBase,
@@ -554,7 +692,9 @@ class LlmTranslator(
                 keyStr = fbKey,
                 temperature = fb.temperature,
                 thinking = fb.thinking,
+                apiProtocol = fbProtocol,
                 maxRetries = fb.retryCount.coerceAtLeast(0),
+                autoSeedRetryOnUnusable = false,
             )
         }
     }
@@ -659,6 +799,62 @@ class LlmTranslator(
                 val end = (p + 1) * queries.size / parts
                 start until end
             }.filter { !it.isEmpty() }
+        }
+
+        internal fun buildChunkGlossaryText(
+            chunkTexts: List<String>,
+            glossary: AidokuGlossary?,
+            manualGlossary: Map<String, String>,
+            fallbackGlossaryText: String?,
+        ): String? {
+            if (glossary == null && manualGlossary.isEmpty()) {
+                return fallbackGlossaryText?.takeIf { it.isNotBlank() }
+            }
+            val merged = LinkedHashMap<String, String>()
+            glossary?.page(chunkTexts)?.forEach { term ->
+                val src = term.source.trim()
+                val tgt = term.target.trim()
+                if (src.isNotEmpty() && tgt.isNotEmpty()) merged[src] = tgt
+            }
+            val manualNormalized = LinkedHashMap<String, Pair<String, String>>()
+            manualGlossary.forEach { (rawSrc, rawTgt) ->
+                val src = rawSrc.trim()
+                val tgt = rawTgt.trim()
+                if (src.isNotEmpty() && tgt.isNotEmpty()) {
+                    manualNormalized[AidokuGlossary.normalized(src)] = src to tgt
+                }
+            }
+            if (manualNormalized.isNotEmpty()) {
+                val chunkNormalized = chunkTexts.joinToString("\n") { AidokuGlossary.normalized(it) }
+                val iter = merged.entries.iterator()
+                while (iter.hasNext()) {
+                    val existing = iter.next()
+                    if (AidokuGlossary.normalized(existing.key) in manualNormalized) {
+                        iter.remove()
+                    }
+                }
+                manualNormalized.forEach { (normKey, pair) ->
+                    if (normKey.isNotEmpty() && chunkNormalized.contains(normKey)) {
+                        merged[pair.first] = pair.second
+                    }
+                }
+            }
+            return if (merged.isEmpty()) null else merged.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        }
+
+        private val TRANSIENT_DELAYS_MS = longArrayOf(1_000L, 3_000L)
+        private val RATE_LIMIT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
+
+        internal fun aidokuRetryDelayMs(err: Throwable, attempt: Int): Long {
+            val cause = translationFailureCause(err)
+            if (attempt == 0 && (cause is java.net.SocketException || cause is java.io.EOFException)) return 0L
+            if (cause is HttpStatusFailure && cause.status == 429) {
+                if (cause.retryAfterMillis > 0L) {
+                    return cause.retryAfterMillis.coerceIn(1_000L, 10_000L)
+                }
+                return RATE_LIMIT_DELAYS_MS[minOf(attempt.coerceAtLeast(0), RATE_LIMIT_DELAYS_MS.lastIndex)]
+            }
+            return TRANSIENT_DELAYS_MS[minOf(attempt.coerceAtLeast(0), TRANSIENT_DELAYS_MS.lastIndex)]
         }
 
         private fun isUnusableReplyFailure(err: Throwable): Boolean {

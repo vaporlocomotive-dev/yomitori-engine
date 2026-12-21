@@ -43,6 +43,8 @@ internal class AidokuLayoutContext(
 
     val allowVerticalOption: Boolean = renderConfig?.orientation != TextOrientation.HORIZONTAL
 
+    val preferVertical: Boolean = renderConfig?.orientation == TextOrientation.VERTICAL
+
     fun measured(block: AidokuBlock): AidokuMeasuredText {
         val text = AidokuDisplayText.displayText(
             AidokuTranslationLengthCap.capped(block.translation ?: "", sourceText = block.sourceText),
@@ -173,7 +175,7 @@ internal object AidokuLayout {
 
     fun isStacked(fit: AidokuLayoutFit): Boolean {
         if (fit.vertical || fit.lines.size < 3) return false
-        val graphemes = fit.lines.sumOf { line -> line.count { it != ' ' } }
+        val graphemes = fit.lines.sumOf { line -> textClusters(line).count { it != " " } }
         return graphemes < fit.lines.size * 2
     }
 
@@ -1338,7 +1340,13 @@ internal object AidokuLayout {
         var active = text
 
         fun verticalOption(innerW: Double, innerH: Double, horizontal: AidokuLayoutFit?, t: AidokuMeasuredText): AidokuLayoutFit? {
-            if (!ctx.allowVerticalOption || !block.vertical || innerH < innerW * 1.5) return null
+            if (!ctx.allowVerticalOption) return null
+            if (ctx.preferVertical) {
+                largestFit(ctx, t, innerW, innerH, vertical = true, minimum = ctx.floorPixels, maximum = maximum)?.let {
+                    return it
+                }
+            }
+            if (!block.vertical || innerH < innerW * 1.5) return null
             val stacked = horizontal?.let(::isStacked) ?: false
             if (!stacked && !(innerH >= innerW * 3.0 && t.characterCount <= 24)) return null
             val vert = largestFit(ctx, t, innerW, innerH, vertical = true, minimum = ctx.floorPixels, maximum = maximum) ?: return null
@@ -1384,7 +1392,7 @@ internal object AidokuLayout {
                 }
             }
             val keep = ctx.tuning.layoutOneLine
-            if (keep < 1.0 && !block.vertical && block.lines.size == 1 && horizontal.lines.size > 1 && !horizontal.vertical) {
+            if (keep < 1.0 && !ctx.preferVertical && !block.vertical && block.lines.size == 1 && horizontal.lines.size > 1 && !horizontal.vertical) {
                 val wrapCap = max(ctx.floorPixels, source * ONE_LINE_WRAP_CAP)
                 val oneLineSize = AidokuFontFitSearch.largestFitting(
                     max(ctx.floorPixels, min(horizontal.size, wrapCap) * keep),
@@ -1466,6 +1474,7 @@ internal object AidokuLayout {
             maximum = min(maximum, max(source, small0.size))
             val found = if (grown.width > start.width + 0.5 || grown.height > start.height + 0.5) fitBox(grown) else null
             if (found != null && found.size > small0.size + 0.5 &&
+                !(ctx.preferVertical && small0.vertical && !found.vertical) &&
                 (found.lines.size <= small0.lines.size || (small0.vertical && !found.vertical && !oneLetter(found)))
             ) {
                 chosen = found
@@ -1513,7 +1522,7 @@ internal object AidokuLayout {
         }
 
         val colChoice = chosen
-        if (colChoice != null && !(keepColumn && colChoice.vertical) && columnLike(colChoice)) {
+        if (colChoice != null && !(keepColumn && colChoice.vertical) && !(ctx.preferVertical && colChoice.vertical) && columnLike(colChoice)) {
             val panel = block.panel?.takeIf { it.width >= NARROW_PANEL * source }?.union(box) ?: page
             val wide = box.insetBy(-HORIZONTAL_REACH * source, 0.0)
                 .intersectOrEmpty(panel)

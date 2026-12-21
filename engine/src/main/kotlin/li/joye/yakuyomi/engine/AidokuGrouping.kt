@@ -1546,9 +1546,8 @@ internal object AidokuParagraphGrouping {
 
     internal fun isRubyKana(cp: Int): Boolean =
         cp in 0x3041..0x3096 ||
-            cp in 0x3099..0x309F ||
-            cp in 0x30A1..0x30FA ||
-            cp in 0x30FC..0x30FF ||
+            cp in 0x3099..0x30A0 ||
+            cp in 0x30A1..0x30FF ||
             cp in 0xFF66..0xFF9D
 
     internal inline fun allCodePointsMatch(text: String, predicate: (Int) -> Boolean): Boolean {

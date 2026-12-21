@@ -184,19 +184,19 @@ class Pipeline(
         readingDirection: AidokuReadingDirection = cfg.readingDirection,
     ): PageResult = processPage(original, analysis, options, readingDirection, null)
 
-    internal suspend fun translatePageWithReadingDirection(
+    suspend fun translatePageWithReadingDirection(
         page: Bitmap,
         options: TranslationPromptOptions = TranslationPromptOptions.EMPTY,
         readingDirection: AidokuReadingDirection = cfg.readingDirection,
-        glossary: AidokuGlossary? = null,
+        glossary: AidokuGlossary?,
     ): PageResult = processPage(page, null, options, readingDirection, glossary)
 
-    internal suspend fun resumePageWithReadingDirection(
+    suspend fun resumePageWithReadingDirection(
         original: Bitmap,
         analysis: PageAnalysis,
         options: TranslationPromptOptions = TranslationPromptOptions.EMPTY,
         readingDirection: AidokuReadingDirection = cfg.readingDirection,
-        glossary: AidokuGlossary? = null,
+        glossary: AidokuGlossary?,
     ): PageResult = processPage(original, analysis, options, readingDirection, glossary)
 
     @OptIn(InternalEngineApi::class)
@@ -208,6 +208,12 @@ class Pipeline(
         glossary: AidokuGlossary? = null,
     ): PageResult {
         currentCoroutineContext().ensureActive()
+        if (callerPage.width <= 0 || callerPage.height <= 0) {
+            return PageResult.Failed("Page dimensions must be positive")
+        }
+        if (previous != null && !isWithinPagePixelBudget(callerPage.width, callerPage.height)) {
+            return PageResult.Failed("Page exceeds the 64 megapixel processing limit")
+        }
         if (!options.isEmpty() && contextForOptions(options) == null) return PageResult.Failed(UNSUPPORTED)
         val tWall = System.currentTimeMillis()
         var stage = "detect"
@@ -244,7 +250,9 @@ class Pipeline(
                         }
                     }
                 }
-                val input = AnalysisRgb.acquire(page) { context.ensureActive() }.also { sourceRgb = it }
+                val input = AnalysisRgb.acquire(page, maxPixels = MAX_PAGE_PIXELS) {
+                    context.ensureActive()
+                }.also { sourceRgb = it }
                 var detectMs = 0L
                 var initialOcrMs = 0L
                 val regions: List<TextRegion>
@@ -298,7 +306,8 @@ class Pipeline(
                             try {
                                 val bandInput = if (isSingleBand) input else AnalysisRgb.acquire(bandBmp)
                                 try {
-                                    val bandW = bandBmp.width.toDouble()
+                                    coroutineScope {
+                                        val bandW = bandBmp.width.toDouble()
                                     val bandH = bandBmp.height.toDouble()
                                     val tDet = System.currentTimeMillis()
                                     val overlapS1S3 = layoutEngine != null && linesOnly && ocr is Ocr && ocr.isAidokuPpocrv6
@@ -320,14 +329,20 @@ class Pipeline(
                                         val frags = detectedLines.mapIndexed { idx, ln -> AidokuLine.fromTextLine(idx, ln) }
                                         if (frags.isNotEmpty()) {
                                             speculativeS3 = async(Dispatchers.Default) {
-                                                runCatching { ocr.recognizeAidokuLines(bandInput, frags) }
+                                                try {
+                                                    Result.success(ocr.recognizeAidokuLines(bandInput, frags))
+                                                } catch (cancelled: CancellationException) {
+                                                    throw cancelled
+                                                } catch (e: Exception) {
+                                                    Result.failure(e)
+                                                }
                                             }
                                         }
                                         bandLayout = layoutJob.await()
                                         grayPrecomputed = grayJob.await()
                                         context.ensureActive()
                                         totalDetectedLines += detectedLines.size
-                                        if (detectedLines.isEmpty()) continue
+                                        if (detectedLines.isEmpty()) return@coroutineScope
 
                                         stage = "ocr"
                                         val tOcr = System.currentTimeMillis()
@@ -441,7 +456,7 @@ class Pipeline(
                                         accDetectMs += System.currentTimeMillis() - tDet
                                         context.ensureActive()
                                         totalDetectedLines += detectedLines.size
-                                        if (detectedLines.isEmpty()) continue
+                                        if (detectedLines.isEmpty()) return@coroutineScope
 
                                         stage = "ocr"
                                         val tOcr = System.currentTimeMillis()
@@ -512,6 +527,7 @@ class Pipeline(
                                         }
                                         blockIdCursor += (withInterior.maxOfOrNull { it.id } ?: -1) + 1
                                         orderCursor += (withInterior.maxOfOrNull { it.readingOrder } ?: -1) + 1
+                                    }
                                     }
                                 } finally {
                                     if (!isSingleBand) bandInput.close()
@@ -595,7 +611,12 @@ class Pipeline(
                                 translatable = translatable,
                                 minProb = cfg.ocr.minProb,
                             )
-                            if (!translatable || (reg.x1 - reg.x0) < 8f || (reg.y1 - reg.y0) < 8f) {
+                            if (!translatable ||
+                                (
+                                    !(usePureAidokuS6S7 && cfg.translator.aidokuProtocol) &&
+                                        ((reg.x1 - reg.x0) < 8f || (reg.y1 - reg.y0) < 8f)
+                                    )
+                            ) {
                                 reg.preserveOriginal = true
                                 intentionallyKept += reg.lines
                             }
@@ -716,13 +737,17 @@ class Pipeline(
                     if (usePureAidokuS6S7 && aidokuBlocks != null && translator != null && sources.isNotEmpty() && canStartTranslation) {
                         val blocksSnap = aidokuBlocks
                         async(Dispatchers.Default) {
-                            runCatching {
+                            try {
                                 AidokuStyle.estimate(
                                     rgbSource = AidokuBitmapRgbSource(input.bitmap),
                                     blocks = blocksSnap,
                                     checkActive = { context.ensureActive() },
                                 )
-                            }.getOrNull()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                null
+                            }
                         }
                     } else {
                         null
@@ -845,6 +870,7 @@ class Pipeline(
                         aidokuBlocks != null &&
                         sources.isNotEmpty()
                     var settledAidokuBlocks: List<AidokuBlock>? = aidokuBlocks
+                    var pendingGlossaryTerms: List<AidokuTerm>? = null
                     val translations = if (sources.isEmpty()) {
                         emptyList()
                     } else if (useAidokuProtocol) {
@@ -875,16 +901,36 @@ class Pipeline(
                         } else {
                             null
                         }
-                        val glossaryText = glossary?.page(segInputs.map { it.text })
-                            ?.takeIf { it.isNotEmpty() }
-                            ?.joinToString("\n") { "${it.source}=${it.target}" }
+                        val manualGlossary = if (options.glossary.isNotEmpty()) {
+                            LinkedHashMap<String, String>(options.glossary.size).apply {
+                                for (entry in options.glossary) {
+                                    put(entry.source, entry.target)
+                                }
+                            }
+                        } else {
+                            emptyMap()
+                        }
+                        val extraGuidance = buildList {
+                            if (options.styleNote.isNotBlank()) add(options.styleNote.trim())
+                            for (entry in options.glossary) {
+                                if (entry.note.isNotBlank()) add("${entry.source}: ${entry.note.trim()}")
+                            }
+                        }
+                        val customInstructions = if (extraGuidance.isEmpty()) {
+                            AidokuTranslationProtocol.DEFAULT_INSTRUCTIONS
+                        } else {
+                            AidokuTranslationProtocol.DEFAULT_INSTRUCTIONS + " " + extraGuidance.joinToString("; ")
+                        }
                         val aidokuRes = translator.translateAidokuPage(
                             segments = segInputs,
                             sourceLanguage = cfg.translator.fromLangName,
                             targetLanguage = cfg.translator.toLangName,
                             imageBase64Jpeg = imgB64,
-                            glossaryText = glossaryText,
-                            collectsTerms = glossary != null && imgB64 != null,
+                            glossaryText = null,
+                            collectsTerms = glossary != null,
+                            customInstructions = customInstructions,
+                            glossary = glossary,
+                            manualGlossary = manualGlossary,
                         )
                         if (aidokuRes.error != null) {
                             runCatching { Log.e(TAG, "$stage failed: ${aidokuRes.error}") }
@@ -897,8 +943,11 @@ class Pipeline(
                             )
                         }
                         usage = aidokuRes.usage
-                        if (glossary != null && aidokuRes.terms.isNotEmpty()) {
-                            glossary.record(AidokuGlossary.markReadTerms(aidokuRes.terms, readyIndices.map { blocksLocal[it] }))
+                        if (glossary != null) {
+                            pendingGlossaryTerms = AidokuGlossary.markReadTerms(
+                                aidokuRes.terms,
+                                readyIndices.map { blocksLocal[it] },
+                            )
                         }
                         val byId = aidokuRes.translations.associateBy { it.id }
                         val updatedBlocks = blocksLocal.toMutableList()
@@ -906,12 +955,10 @@ class Pipeline(
                         for (i in textRegions.indices) {
                             val rIdx = readyIndices[i]
                             val origBlk = blocksLocal[rIdx]
-                            val seg = byId["v2-block-${origBlk.id}"]
-                            val applied = if (seg != null) {
-                                AidokuTranslationProtocol.applyBlockReply(origBlk, seg, cfg.translator.toLangName)
-                            } else {
-                                origBlk
+                            val seg = checkNotNull(byId["v2-block-${origBlk.id}"]) {
+                                "Missing Aidoku translation for v2-block-${origBlk.id}"
                             }
+                            val applied = AidokuTranslationProtocol.applyBlockReply(origBlk, seg, cfg.translator.toLangName)
                             updatedBlocks[rIdx] = applied
                             outList.add(applied.translation ?: origBlk.sourceText)
                         }
@@ -963,7 +1010,7 @@ class Pipeline(
                             settledAidokuBlocks = list
                         }
                     }
-                    if (usePureAidokuS6S7 && aidokuBlocks != null && settledAidokuBlocks != null) {
+                    if ((usePureAidokuS6S7 || useAidokuProtocol) && aidokuBlocks != null && settledAidokuBlocks != null) {
                         settledAidokuBlocks = AidokuPipelineSupport.settlePostTranslation(
                             output = settledAidokuBlocks,
                             interior = aidokuBlocks,
@@ -978,9 +1025,19 @@ class Pipeline(
                     currentCoroutineContext().ensureActive()
                     val translateMs = System.currentTimeMillis() - tTr
                     val kept = if (translator != null) {
-                        val baseKept = TextFilter.apply(textRegions, cfg.translator.filterText)
+                        val baseKept = if (useAidokuProtocol && usePureAidokuS6S7) {
+                            val re = cfg.translator.filterText?.takeIf { it.isNotEmpty() }?.let {
+                                runCatching { Regex(it) }.getOrNull()
+                            }
+                            textRegions.filter { reg ->
+                                val t = reg.translatedText.trim()
+                                t.isNotEmpty() && (re == null || !re.containsMatchIn(t))
+                            }
+                        } else {
+                            TextFilter.apply(textRegions, cfg.translator.filterText)
+                        }
                         val settledLocal = settledAidokuBlocks
-                        if (usePureAidokuS6S7 && settledLocal != null) {
+                        if ((usePureAidokuS6S7 || useAidokuProtocol) && settledLocal != null) {
                             baseKept.filter { reg ->
                                 val rIdx = regionIndexByRef[reg] ?: return@filter true
                                 val blk = settledLocal[rIdx]
@@ -1041,7 +1098,6 @@ class Pipeline(
                             }
                     } else {
                         val useAidokuLayoutPainter = usePureAidokuS6S7 &&
-                            cfg.render.orientation != TextOrientation.VERTICAL &&
                             settledAidokuBlocks != null
                         val styledBlocksForLayout: List<AidokuBlock>? = if (useAidokuLayoutPainter) {
                             val preStyled = speculativeStyleJob?.await()
@@ -1237,6 +1293,9 @@ class Pipeline(
                             usage?.completionTokens ?: 0,
                         )
                     currentCoroutineContext().ensureActive()
+                    if (glossary != null) {
+                        pendingGlossaryTerms?.let(glossary::record)
+                    }
                     val output = requireNotNull(rendered)
                     transferRequested = true
                     if (hasPending) {
@@ -1350,6 +1409,10 @@ class Pipeline(
 
     companion object {
         private const val TAG = "Pipeline"
+        internal const val MAX_PAGE_PIXELS = AidokuImagePixelCap.MAX_PIXELS
+
+        internal fun isWithinPagePixelBudget(width: Int, height: Int): Boolean =
+            width > 0 && height > 0 && width.toLong() * height.toLong() <= MAX_PAGE_PIXELS
     }
 }
 

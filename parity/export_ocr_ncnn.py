@@ -164,7 +164,7 @@ def export():
     OCR = E.load_OCR()
     dictionary = [s[:-1] for s in open(ALPHABET, encoding="utf-8").readlines()]
     model = OCR(dictionary, 768)
-    sd = torch.load(E.CKPT, map_location="cpu")
+    sd = torch.load(E.CKPT, map_location="cpu", weights_only=True)
     sd = sd["model"] if "model" in sd else sd
     for k in list(sd):
         if k.endswith("pe.pe"):

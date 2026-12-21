@@ -28,6 +28,18 @@ object LlmModels {
     class ListResult(val models: List<ModelInfo>, val failure: FailureKind? = null)
 
     private const val TAG = "LlmModels"
+    private const val MAX_MODEL_ID_LENGTH = 256
+    private const val MAX_DISCOVERED_MODELS = 4096
+
+    private fun nonRedirectingClient(httpClient: OkHttpClient): OkHttpClient =
+        if (httpClient === client || (!httpClient.followRedirects && !httpClient.followSslRedirects)) {
+            httpClient
+        } else {
+            httpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+        }
 
     private val client = OkHttpClient.Builder()
         .addNetworkInterceptor { chain -> chain.proceed(chain.request()).withBoundedRetryAfter() }
@@ -73,9 +85,10 @@ object LlmModels {
                 return@withContext ListResult(emptyList())
             }
             try {
+                val safeClient = nonRedirectingClient(httpClient)
                 val models = when (source) {
-                    ModelSource.OPENAI -> fetchOpenAI(modelsUrl, apiKey, httpClient)
-                    ModelSource.GEMINI -> fetchGemini(modelsUrl, apiKey, httpClient)
+                    ModelSource.OPENAI -> fetchOpenAI(modelsUrl, apiKey, safeClient)
+                    ModelSource.GEMINI -> fetchGemini(modelsUrl, apiKey, safeClient)
                     ModelSource.NONE -> emptyList()
                 }
                 ListResult(models)
@@ -142,8 +155,15 @@ object LlmModels {
                 if ((0 until methods.length()).none { methods.opt(it) == "generateContent" }) continue
             }
             val raw = row?.opt(idField) as? String
-            val id = if (gemini) raw?.substringAfterLast('/') else raw
-            if (id.isNullOrBlank()) malformed = true else ids.add(id)
+            val id = (if (gemini) raw?.substringAfterLast('/') else raw)?.trim()
+            val validId = !id.isNullOrBlank() &&
+                id.length <= MAX_MODEL_ID_LENGTH &&
+                id.none { it < ' ' || it == '\u007F' }
+            if (!validId) {
+                malformed = true
+            } else if (ids.size < MAX_DISCOVERED_MODELS) {
+                ids.add(id)
+            }
         }
         if (ids.isEmpty() && malformed) throw JSONException("No usable model identifiers")
         return ids.map { ModelInfo(it, it) }

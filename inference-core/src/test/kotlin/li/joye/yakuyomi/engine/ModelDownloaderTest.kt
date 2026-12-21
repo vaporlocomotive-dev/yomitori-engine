@@ -648,7 +648,7 @@ class ModelDownloaderTest {
     @Test
     fun defaultManifestUrlIsPinnedToImmutableCommit() {
         assertEquals(
-            "https://raw.githubusercontent.com/hvboq/yomitori-engine/models-v6/models.json",
+            "https://raw.githubusercontent.com/vaporlocomotive-dev/yomitori-engine/models-v6/models.json",
             ModelDownloader.DEFAULT_MANIFEST_URL,
         )
         assertFalse(ModelDownloader.DEFAULT_MANIFEST_URL.contains("/main/"))
@@ -743,6 +743,23 @@ class ModelDownloaderTest {
         } finally {
             baseHttp.dispatcher.executorService.shutdown()
             baseHttp.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun sha256RejectsSymbolicLinks() {
+        val dir = Files.createTempDirectory("model-sha256-symlink").toFile()
+        try {
+            val target = dir.resolve("real.bin").apply { writeBytes("model-bytes".toByteArray()) }
+            val link = dir.resolve("link.bin")
+            val symlinkSupported = runCatching { Files.createSymbolicLink(link.toPath(), target.toPath()) }.isSuccess
+            assumeTrue("Filesystem does not allow creating symbolic links", symlinkSupported)
+
+            assertEquals(ModelDownloader.sha256(target), ModelDownloader.sha256(target))
+            assertThrows(IllegalArgumentException::class.java) {
+                ModelDownloader.sha256(link)
+            }
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
@@ -1021,6 +1038,162 @@ class ModelDownloaderTest {
             assertEquals(emptyList<String>(), dir.list()!!.toList())
         } finally {
             allowSecondRead.countDown()
+            dir.deleteRecursively()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun rangeRetryRejectsSymlinkSwappedPartFileWithoutWritingThroughLink() = runBlocking {
+        val dir = Files.createTempDirectory("model-range-symlink-swap").toFile()
+        val victim = Files.createTempFile("model-range-victim", ".bin").toFile().apply {
+            writeBytes("UNTOUCHED-VICTIM".toByteArray())
+        }
+        val payload = ByteArray(4096) { i -> ((i * 23 + 3) and 0xff).toByte() }
+        val entry = model(payload)
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val range = chain.request().header("Range")
+            if (range == null) {
+                val firstHalf = payload.copyOfRange(0, 1024)
+                val failingBody = object : ResponseBody() {
+                    override fun contentType() = null
+                    override fun contentLength() = payload.size.toLong()
+                    override fun source(): okio.BufferedSource {
+                        var sent = false
+                        return object : Source {
+                            override fun read(sink: Buffer, byteCount: Long): Long {
+                                if (!sent) {
+                                    sent = true
+                                    sink.write(firstHalf)
+                                    return firstHalf.size.toLong()
+                                }
+                                throw IOException("simulated mid-stream reset")
+                            }
+
+                            override fun timeout() = Timeout.NONE
+                            override fun close() = Unit
+                        }.buffer()
+                    }
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(failingBody)
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes 1024-4095/4096")
+                    .body(payload.copyOfRange(1024, payload.size).toResponseBody())
+                    .build()
+            }
+        }.build()
+        try {
+            val probeLink = dir.resolve(".symlink-probe")
+            val symlinkSupported = runCatching { Files.createSymbolicLink(probeLink.toPath(), victim.toPath()) }.isSuccess
+            probeLink.delete()
+            assumeTrue("Filesystem does not allow creating symbolic links", symlinkSupported)
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking {
+                    ModelDownloader.ensure(
+                        models = listOf(entry),
+                        destDir = dir,
+                        httpClient = http,
+                        hash = ModelDownloader::sha256,
+                        onFilePublished = {},
+                        onProgress = {},
+                        retryDelay = {
+                            val part = dir.listFiles().orEmpty().single { it.name.endsWith(".part") }
+                            assertTrue(part.delete())
+                            Files.createSymbolicLink(part.toPath(), victim.toPath())
+                        },
+                    )
+                }
+            }
+            assertArrayEquals("UNTOUCHED-VICTIM".toByteArray(), victim.readBytes())
+            assertFalse(dir.resolve(entry.name).exists())
+        } finally {
+            victim.delete()
+            dir.deleteRecursively()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun rangeRetryRejectsOnDiskTamperedPartFileBeforePublication() = runBlocking {
+        val dir = Files.createTempDirectory("model-range-tamper").toFile()
+        val payload = ByteArray(4096) { i -> ((i * 29 + 1) and 0xff).toByte() }
+        val entry = model(payload)
+        val existing = dir.resolve(entry.name).apply { writeBytes(byteArrayOf(7, 7, 7)) }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val range = chain.request().header("Range")
+            if (range == null) {
+                val firstHalf = payload.copyOfRange(0, 1024)
+                val failingBody = object : ResponseBody() {
+                    override fun contentType() = null
+                    override fun contentLength() = payload.size.toLong()
+                    override fun source(): okio.BufferedSource {
+                        var sent = false
+                        return object : Source {
+                            override fun read(sink: Buffer, byteCount: Long): Long {
+                                if (!sent) {
+                                    sent = true
+                                    sink.write(firstHalf)
+                                    return firstHalf.size.toLong()
+                                }
+                                throw IOException("simulated mid-stream reset")
+                            }
+
+                            override fun timeout() = Timeout.NONE
+                            override fun close() = Unit
+                        }.buffer()
+                    }
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(failingBody)
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes 1024-4095/4096")
+                    .body(payload.copyOfRange(1024, payload.size).toResponseBody())
+                    .build()
+            }
+        }.build()
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking {
+                    ModelDownloader.ensure(
+                        models = listOf(entry),
+                        destDir = dir,
+                        httpClient = http,
+                        hash = ModelDownloader::sha256,
+                        onFilePublished = {},
+                        onProgress = {},
+                        retryDelay = {
+                            val part = dir.listFiles().orEmpty().single { it.name.endsWith(".part") }
+                            val bytes = part.readBytes()
+                            bytes[0] = (bytes[0].toInt() xor 0xff).toByte()
+                            part.writeBytes(bytes)
+                        },
+                    )
+                }
+            }
+            assertArrayEquals(byteArrayOf(7, 7, 7), existing.readBytes())
+            assertEquals(listOf(entry.name), dir.list()!!.toList())
+        } finally {
             dir.deleteRecursively()
             http.dispatcher.executorService.shutdown()
             http.connectionPool.evictAll()

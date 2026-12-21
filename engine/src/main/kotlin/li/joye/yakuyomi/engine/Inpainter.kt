@@ -214,7 +214,7 @@ class Inpainter private constructor(
                             activeMaskBounds(maskPx, w, candidateBounds)?.takeIf { it != candidateBounds }?.let { support ->
                                 flatBackground(page, textMask, support)
                             }
-                        }
+                        } ?: flatBackgroundFromMask(page, maskPx, w, candidateBounds)
                         val contourMoat = if (rectBackground == null) {
                             contourMoatPlan(
                                 page = page,
@@ -534,6 +534,7 @@ class Inpainter private constructor(
             predictMaskNet = predictor,
             outputDilation = 0,
             threshold = AidokuRemovalMask.DEFAULT_THRESHOLD,
+            pruneOutsideSeed = false,
             checkActive = checkActive,
         )
     }
@@ -822,6 +823,54 @@ class Inpainter private constructor(
             textMask.getPixels(text, 0, bounds.width, bounds.left, bounds.top + y, bounds.width, rows)
             for (dy in 0 until rows) {
                 evidence.observeRow(y + dy, pixels, text, dy * bounds.width)
+            }
+        }
+        return evidence.classify()
+    }
+
+    /**
+     * Re-evaluates rectangular flat-background evidence against the dilated removal mask when
+     * tight segmentation misses isolated stroke/AA pixels inside an otherwise uniform bubble.
+     * Requires every pixel in the expanded bounds (masked or unmasked) to remain fully opaque.
+     */
+    private fun flatBackgroundFromMask(
+        page: Bitmap,
+        maskPx: IntArray,
+        pageW: Int,
+        removal: PixelBounds,
+    ): FlatBackground? {
+        val collar = FlatBackgroundEvidence.COLLAR_PIXELS
+        if (removal.left < collar || removal.top < collar ||
+            removal.right > page.width - collar || removal.bottom > page.height - collar
+        ) return null
+        val bounds = PixelBounds(
+            (removal.left - collar).coerceAtLeast(0),
+            (removal.top - collar).coerceAtLeast(0),
+            (removal.right + collar).coerceAtMost(page.width),
+            (removal.bottom + collar).coerceAtMost(page.height),
+        )
+        val boundsW = bounds.width
+        val height = bounds.bottom - bounds.top
+        val evidence = FlatBackgroundEvidence(boundsW, height)
+        val chunkRows = minOf(BITMAP_CHUNK_ROWS, height)
+        val pixels = IntArray(boundsW * chunkRows)
+        val maskChunk = IntArray(pixels.size)
+        for (y in 0 until height step BITMAP_CHUNK_ROWS) {
+            val rows = minOf(BITMAP_CHUNK_ROWS, height - y)
+            page.getPixels(pixels, 0, boundsW, bounds.left, bounds.top + y, boundsW, rows)
+            val count = boundsW * rows
+            for (i in 0 until count) {
+                if ((pixels[i] ushr 24) != 255) return null
+            }
+            for (dy in 0 until rows) {
+                System.arraycopy(
+                    maskPx,
+                    (bounds.top + y + dy) * pageW + bounds.left,
+                    maskChunk,
+                    dy * boundsW,
+                    boundsW,
+                )
+                evidence.observeRow(y + dy, pixels, maskChunk, dy * boundsW)
             }
         }
         return evidence.classify()
@@ -1788,7 +1837,6 @@ class Inpainter private constructor(
         private val MASK_UNET_FLAVOR = NcnnFlavor(numThreads = 1, serialize = false, lowPriority = false)
         private const val BITMAP_CHUNK_ROWS = 64
         private const val CONTOUR_MOAT_OUTER_FILL_RADIUS = 4
-        private const val CONTOUR_MOAT_BORDER_PRESERVE_LUM = 140.0
 
         fun withoutSiblingMaskNet(modelPath: String?, cfg: InpainterConfig): Inpainter =
             Inpainter(modelPath, cfg, maskModelPath = null, loadSiblingMaskNet = false)

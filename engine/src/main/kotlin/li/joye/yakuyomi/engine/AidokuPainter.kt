@@ -59,7 +59,7 @@ internal class ArrayAidokuPixelSource(
  * - Pre-draw background sampling (5x5 grid + busy detector on restored background)
  * - WCAG contrast-enforced fill/outline legibility (`houseOutline`, `blendedOutline`, `largeHalo`)
  * - 1.5x painted outline width (`strokeWidth = paintedOutline * 2` round-join stroke before fill)
- * - Vertical presentation forms (`36` mappings + `"..." -> "…"`)
+ * - Vertical presentation forms (`34` mappings + `"..." -> "…"`)
  * - Preserves `background.density` and unmasked original alpha on the output bitmap
  * - Protected-pixel overlap check with 1 layout retry using `fixedObstacles`
  */

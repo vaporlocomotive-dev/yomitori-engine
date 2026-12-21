@@ -113,9 +113,14 @@ class NcnnForwardHookTest {
             }
         }
         // 開始前問一次＋等翻譯期間至少再問 minAborts−1 次（每 LOW_PRIORITY_POLL_MS 一次）；這段夜讀都不能進掛鉤
-        val asked = hook.abortAsked.await(5, TimeUnit.SECONDS)
-        val enteredWhileTranslating = hook.events.any { it.startsWith("enter") }
-        release.countDown()
+        val asked: Boolean
+        val enteredWhileTranslating: Boolean
+        try {
+            asked = hook.abortAsked.await(5, TimeUnit.SECONDS)
+            enteredWhileTranslating = synchronized(hook.events) { hook.events.any { it.startsWith("enter") } }
+        } finally {
+            release.countDown()
+        }
         translation.join(5_000)
         nightThread.join(5_000)
         assertFalse("夜讀執行緒沒結束", nightThread.isAlive)

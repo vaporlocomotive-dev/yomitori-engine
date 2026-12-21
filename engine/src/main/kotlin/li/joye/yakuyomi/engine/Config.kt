@@ -102,6 +102,7 @@ data class FallbackTranslatorConfig(
     val temperature: Double = 0.3,
     val thinking: Boolean = false,
     val retryCount: Int = 0,
+    val apiProtocol: String = "chat_completions",
 )
 
 data class TranslatorConfig(

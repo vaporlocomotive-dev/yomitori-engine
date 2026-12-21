@@ -144,7 +144,7 @@ def build_model(ckpt):
     """AOTGenerator + 載權重。ckpt 是 {'model': state_dict}（照上游 AotInpainter._load）。"""
     AOTGenerator = load_AOTGenerator()
     model = AOTGenerator()
-    sd = torch.load(ckpt, map_location="cpu")
+    sd = torch.load(ckpt, map_location="cpu", weights_only=True)
     sd = sd["model"] if "model" in sd else sd
     res = model.load_state_dict(sd)
     print(f"load_state_dict OK（missing={len(res.missing_keys)} unexpected={len(res.unexpected_keys)}）")

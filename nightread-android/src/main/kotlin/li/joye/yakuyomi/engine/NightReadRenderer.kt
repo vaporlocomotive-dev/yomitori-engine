@@ -328,8 +328,9 @@ object NightReadRenderer {
         body: (AnalysisRgb, Detection, BooleanArray) -> T,
     ): T? {
         inpaintMask?.let { requireFitsPage(it, page) }
+        // Reject oversized transparent inputs before allocating a full-size matte; opaque inputs may still be scaled.
         // Interpretation precedes interpolation: filtering transparent RGB first loses the matte.
-        AnalysisRgb.acquire(page).use { source ->
+        AnalysisRgb.acquire(page, maxPixels = MAX_PIXELS.toLong()).use { source ->
             val opaqueSource = source.bitmap
             val work = scaleToBudget(opaqueSource, stats)
             var scaledLease: AnalysisRgb? = null

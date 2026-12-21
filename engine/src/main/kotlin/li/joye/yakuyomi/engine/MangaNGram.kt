@@ -3,6 +3,10 @@ package li.joye.yakuyomi.engine
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.ln
@@ -191,10 +195,29 @@ class MangaNGram private constructor(
         private const val MAX_BYTES = 32 * 1_048_576
 
         fun fromFile(file: File): MangaNGram {
-            require(file.isFile && file.length() in HEADER_BYTES.toLong()..MAX_BYTES.toLong()) {
-                "Invalid MangaNGram file: ${file.path} (exists=${file.exists()}, size=${file.length()})"
+            val path = file.toPath()
+            val attrs = try {
+                Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: Exception) {
+                throw IllegalArgumentException("Invalid MangaNGram file: ${file.path}")
             }
-            return fromBytes(file.readBytes())
+            require(attrs.isRegularFile && !attrs.isSymbolicLink && attrs.size() in HEADER_BYTES.toLong()..MAX_BYTES.toLong()) {
+                "Invalid MangaNGram file: ${file.path} (regular=${attrs.isRegularFile}, size=${attrs.size()})"
+            }
+            val bytes = Files.newInputStream(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { input ->
+                val out = java.io.ByteArrayOutputStream(attrs.size().toInt().coerceIn(HEADER_BYTES, MAX_BYTES))
+                val chunk = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(chunk)
+                    if (read <= 0) break
+                    total += read
+                    require(total <= MAX_BYTES) { "Malformed MNG3DATA size exceeds limit: >$MAX_BYTES" }
+                    out.write(chunk, 0, read)
+                }
+                out.toByteArray()
+            }
+            return fromBytes(bytes)
         }
 
         fun fromBytes(bytes: ByteArray): MangaNGram {

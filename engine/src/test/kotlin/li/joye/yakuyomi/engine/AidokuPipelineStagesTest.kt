@@ -345,11 +345,26 @@ class AidokuPipelineStagesTest {
         assertTrue(AidokuRoleFilter.isFragment(mkBlock(1, "OOOOOOO", balloon = null), emptyList()))
         assertFalse(AidokuRoleFilter.isFragment(mkBlock(2, "AAAAAAA", balloon = b), emptyList()))
 
-        assertTrue(AidokuRoleFilter.keepsSource(mkBlock(3, "……", balloon = b)))
+        // Matches upstream PipelineRoleFilter.swift:38-51: multi-mark punctuation and >8 digits
+        // inside a balloon stay translatable; single narrow/square mark or non-balloon marks/runs keep source.
+        assertFalse(AidokuRoleFilter.keepsSource(mkBlock(3, "……", balloon = b)))
         assertTrue(AidokuRoleFilter.keepsSource(mkBlock(4, "!!", balloon = null)))
-        assertTrue(AidokuRoleFilter.keepsSource(mkBlock(5, "9000000000000", balloon = b)))
+        assertFalse(AidokuRoleFilter.keepsSource(mkBlock(5, "9000000000000", balloon = b)))
         assertTrue(AidokuRoleFilter.keepsSource(mkBlock(6, "OOOOOOO", balloon = null)))
         assertFalse(AidokuRoleFilter.keepsSource(mkBlock(7, "どうしたの？", balloon = b)))
+        val squareMarkLine = makeLine(8, 100.0, 100.0, 140.0, 140.0, text = "…", confidence = 0.99f)
+        val squareMarkBlock = AidokuBlock(
+            id = 8,
+            lines = listOf(squareMarkLine),
+            bounds = squareMarkLine.bounds,
+            polygon = squareMarkLine.polygon,
+            vertical = true,
+            readingOrder = 8,
+            sourceText = "…",
+            balloon = b,
+            detectedBalloon = b,
+        )
+        assertTrue(AidokuRoleFilter.keepsSource(squareMarkBlock))
     }
 
     @Test
@@ -477,16 +492,16 @@ class AidokuPipelineStagesTest {
             val midX = poly.map { it.x }.average()
             when {
                 midX > 500.0 -> {
-                    // Trims leading/trailing non-kana noise and computes hint across spanned kanji!
+                    // Trims leading/trailing non-kana noise (note: '・' U+30FB is in upstream PipelineReplyText.isKana 0x3040..0x30FF).
                     AidokuPpocrRecognizer.CharacterRead(
-                        read = AidokuPpocrRecognizer.DecodedRead("・そのさき・", 0.92),
+                        read = AidokuPpocrRecognizer.DecodedRead("!そのさき!", 0.92),
                         characters = listOf(
-                            AidokuPpocrRecognizer.EmittedCharacter("・", 0.01, 0.04),
+                            AidokuPpocrRecognizer.EmittedCharacter("!", 0.01, 0.04),
                             AidokuPpocrRecognizer.EmittedCharacter("そ", 0.12, 0.20),
                             AidokuPpocrRecognizer.EmittedCharacter("の", 0.25, 0.35),
                             AidokuPpocrRecognizer.EmittedCharacter("さ", 0.45, 0.55),
                             AidokuPpocrRecognizer.EmittedCharacter("き", 0.65, 0.78),
-                            AidokuPpocrRecognizer.EmittedCharacter("・", 0.90, 0.95),
+                            AidokuPpocrRecognizer.EmittedCharacter("!", 0.90, 0.95),
                         ),
                     )
                 }

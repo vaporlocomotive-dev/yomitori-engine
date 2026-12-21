@@ -9,6 +9,73 @@ import kotlin.math.min
 
 /** Pure helpers for Aidoku V2 pipeline orchestration (banding, S1||S3 merge, post-S5 settlement). */
 internal object AidokuPipelineSupport {
+    const val BAND_OVERLAP_PX = 48
+
+    internal fun computeExpandedBandRange(
+        band: IntRange,
+        pageHeight: Int,
+        overlapPx: Int = BAND_OVERLAP_PX,
+    ): IntRange {
+        if (band.isEmpty() || pageHeight <= 0) return IntRange.EMPTY
+        val pad = overlapPx.coerceAtLeast(0)
+        val first = if (band.first > 0) (band.first - pad).coerceAtLeast(0) else 0
+        val last = if (band.last < pageHeight - 1) {
+            (band.last + pad).coerceAtMost(pageHeight - 1)
+        } else {
+            (pageHeight - 1).coerceAtLeast(0)
+        }
+        return first..last
+    }
+
+    internal fun bandOverlapWeight(
+        row: Int,
+        overlapStart: Int,
+        overlapEnd: Int,
+    ): Double {
+        val span = overlapEnd - overlapStart
+        if (span <= 0) return 0.5
+        return ((row - overlapStart).toDouble() / span.toDouble()).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * Feathers one overlap row in-place (`dst` holds the earlier band, `src` holds the next band).
+     * Pixels where `dst == src` are left untouched so unmasked original RGB/alpha stay bit-identical.
+     */
+    internal fun blendBandOverlapRow(
+        dst: IntArray,
+        dstOffset: Int,
+        src: IntArray,
+        srcOffset: Int,
+        width: Int,
+        t: Double,
+    ) {
+        val weight = t.coerceIn(0.0, 1.0)
+        if (weight <= 0.0) return
+        if (weight >= 1.0) {
+            System.arraycopy(src, srcOffset, dst, dstOffset, width)
+            return
+        }
+        val inv = 1.0 - weight
+        for (x in 0 until width) {
+            val d = dst[dstOffset + x]
+            val s = src[srcOffset + x]
+            if (d == s) continue
+            val da = (d ushr 24) and 0xFF
+            val dr = (d ushr 16) and 0xFF
+            val dg = (d ushr 8) and 0xFF
+            val db = d and 0xFF
+            val sa = (s ushr 24) and 0xFF
+            val sr = (s ushr 16) and 0xFF
+            val sg = (s ushr 8) and 0xFF
+            val sb = s and 0xFF
+            val a = (da * inv + sa * weight + 0.5).toInt().coerceIn(0, 255)
+            val r = (dr * inv + sr * weight + 0.5).toInt().coerceIn(0, 255)
+            val g = (dg * inv + sg * weight + 0.5).toInt().coerceIn(0, 255)
+            val b = (db * inv + sb * weight + 0.5).toInt().coerceIn(0, 255)
+            dst[dstOffset + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+
     fun shouldUsePureAidokuS6S7(
         hasLayoutDetector: Boolean,
         hasMaskUnet: Boolean,
@@ -112,9 +179,7 @@ internal object AidokuPipelineSupport {
         val filtered = AidokuRoleFilter.keepingArt(rescued, layout)
         return BooleanArray(blocks.size) { idx ->
             idx < eligibleFlags.size && eligibleFlags[idx] &&
-                filtered[idx].role != AidokuRole.BACKGROUND &&
-                filtered[idx].translation != null &&
-                !AidokuRoleFilter.keepsSource(filtered[idx])
+                AidokuLayout.isPaintable(filtered[idx])
         }
     }
 
@@ -174,33 +239,47 @@ internal object AidokuPipelineSupport {
             density = page.density
             eraseColor(Color.BLACK)
         }
-        val fullCleaned = page.copy(Bitmap.Config.ARGB_8888, true).apply {
-            density = page.density
-        }
+        var fullCleaned: Bitmap? = null
         var transferred = false
         try {
-            val rowBuf = IntArray(w * 64)
+            val cleaned = checkNotNull(page.copy(Bitmap.Config.ARGB_8888, true)) { "Cannot copy page bitmap" }.apply {
+                density = page.density
+            }
+            fullCleaned = cleaned
+            val chunkRows = 64
+            val rowBuf = IntArray(w * chunkRows)
+            val dstBuf = IntArray(w * chunkRows)
+            var prevExpandedLast = -1
             for (band in bands) {
                 checkActive()
-                val y0 = band.first
-                val bh = band.last - band.first + 1
-                if (bh <= 0) continue
-                val bandRect = AidokuRect.fromXYWH(0.0, y0.toDouble(), w.toDouble(), bh.toDouble())
-                val bandErased = erasedBlocks.filter { it.bounds.intersects(bandRect) }
-                    .map { offsetBlockY(it, -y0.toDouble(), 0, 0, 0) }
+                if (band.isEmpty()) continue
+                val ownedFirst = band.first.coerceIn(0, h - 1)
+                val ownedLast = band.last.coerceIn(0, h - 1)
+                val ownedH = ownedLast - ownedFirst + 1
+                if (ownedH <= 0) continue
+
+                val expanded = computeExpandedBandRange(ownedFirst..ownedLast, h, BAND_OVERLAP_PX)
+                if (expanded.isEmpty()) continue
+                val expY0 = expanded.first
+                val expH = expanded.last - expanded.first + 1
+                val expRect = AidokuRect.fromXYWH(0.0, expY0.toDouble(), w.toDouble(), expH.toDouble())
+                val bandErased = erasedBlocks.filter { it.bounds.intersects(expRect) }
+                    .map { offsetBlockY(it, -expY0.toDouble(), 0, 0, 0) }
                 if (bandErased.isEmpty()) continue
-                val bandKept = keptBlocks.filter { it.bounds.intersects(bandRect) }
-                    .map { offsetBlockY(it, -y0.toDouble(), 0, 0, 0) }
-                val bandLayout = layout.filter { it.bounds.intersects(bandRect) }
-                    .map { offsetLayoutY(it, -y0.toDouble()) }
-                val bandPage = Bitmap.createBitmap(page, 0, y0, w, bh).apply { density = page.density }
-                val bandInputBmp = if (input.bitmap === page) {
-                    bandPage
-                } else {
-                    Bitmap.createBitmap(input.bitmap, 0, y0, w, bh).apply { density = page.density }
-                }
+                val bandKept = keptBlocks.filter { it.bounds.intersects(expRect) }
+                    .map { offsetBlockY(it, -expY0.toDouble(), 0, 0, 0) }
+                val bandLayout = layout.filter { it.bounds.intersects(expRect) }
+                    .map { offsetLayoutY(it, -expY0.toDouble()) }
+                val bandPage = Bitmap.createBitmap(page, 0, expY0, w, expH).apply { density = page.density }
+                var bandInputBmp: Bitmap? = null
                 try {
-                    AnalysisRgb.acquire(bandInputBmp).use { bandInput ->
+                    val resolvedInputBmp = if (input.bitmap === page) {
+                        bandPage
+                    } else {
+                        Bitmap.createBitmap(input.bitmap, 0, expY0, w, expH).apply { density = page.density }
+                    }
+                    bandInputBmp = resolvedInputBmp
+                    AnalysisRgb.acquire(resolvedInputBmp).use { bandInput ->
                         val maskPair = inpainter.buildAidokuTightAndDilatedMasks(
                             input = bandInput,
                             erasedBlocks = bandErased,
@@ -217,15 +296,51 @@ internal object AidokuPipelineSupport {
                                 checkActive = checkActive,
                             )
                             try {
-                                var dy = 0
-                                while (dy < bh) {
-                                    val rows = min(64, bh - dy)
-                                    maskPair.tightBitmap.getPixels(rowBuf, 0, w, 0, dy, w, rows)
-                                    fullMask.setPixels(rowBuf, 0, w, 0, y0 + dy, w, rows)
-                                    bandCleaned.getPixels(rowBuf, 0, w, 0, dy, w, rows)
-                                    fullCleaned.setPixels(rowBuf, 0, w, 0, y0 + dy, w, rows)
-                                    dy += rows
+                                // Copy only this band's owned rows to fullMask (no seam conflict).
+                                val maskSrcY = ownedFirst - expY0
+                                var mdy = 0
+                                while (mdy < ownedH) {
+                                    val rows = min(chunkRows, ownedH - mdy)
+                                    maskPair.tightBitmap.getPixels(rowBuf, 0, w, 0, maskSrcY + mdy, w, rows)
+                                    fullMask.setPixels(rowBuf, 0, w, 0, ownedFirst + mdy, w, rows)
+                                    mdy += rows
                                 }
+
+                                // Feather overlap rows shared with the previously written band; copy the rest.
+                                val overlapEnd = if (prevExpandedLast >= expY0) {
+                                    min(expanded.last, prevExpandedLast)
+                                } else {
+                                    expY0 - 1
+                                }
+                                if (overlapEnd >= expY0) {
+                                    val ovCount = overlapEnd - expY0 + 1
+                                    var ody = 0
+                                    while (ody < ovCount) {
+                                        val rows = min(chunkRows, ovCount - ody)
+                                        val pageY = expY0 + ody
+                                        fullCleaned.getPixels(dstBuf, 0, w, 0, pageY, w, rows)
+                                        bandCleaned.getPixels(rowBuf, 0, w, 0, ody, w, rows)
+                                        for (r in 0 until rows) {
+                                            val t = bandOverlapWeight(pageY + r, expY0, overlapEnd)
+                                            blendBandOverlapRow(dstBuf, r * w, rowBuf, r * w, w, t)
+                                        }
+                                        fullCleaned.setPixels(dstBuf, 0, w, 0, pageY, w, rows)
+                                        ody += rows
+                                    }
+                                }
+                                val copyStartY = max(expY0, overlapEnd + 1)
+                                val copyH = expanded.last - copyStartY + 1
+                                if (copyH > 0) {
+                                    val srcStartY = copyStartY - expY0
+                                    var cdy = 0
+                                    while (cdy < copyH) {
+                                        val rows = min(chunkRows, copyH - cdy)
+                                        bandCleaned.getPixels(rowBuf, 0, w, 0, srcStartY + cdy, w, rows)
+                                        fullCleaned.setPixels(rowBuf, 0, w, 0, copyStartY + cdy, w, rows)
+                                        cdy += rows
+                                    }
+                                }
+                                prevExpandedLast = max(prevExpandedLast, expanded.last)
                             } finally {
                                 if (bandCleaned !== bandPage) bandCleaned.recycle()
                             }
@@ -234,19 +349,21 @@ internal object AidokuPipelineSupport {
                         }
                     }
                 } finally {
-                    if (bandInputBmp !== bandPage) bandInputBmp.recycle()
-                    bandPage.recycle()
+                    val allocated = bandInputBmp
+                    if (allocated != null && allocated !== bandPage && allocated !== input.bitmap) allocated.recycle()
+                    if (bandPage !== page) bandPage.recycle()
                 }
             }
             for (r in regions) {
                 if (!r.preserveOriginal) r.onArt = true
             }
+            val resultCleaned = checkNotNull(fullCleaned)
             transferred = true
-            return fullMask to fullCleaned
+            return fullMask to resultCleaned
         } finally {
             if (!transferred) {
                 fullMask.recycle()
-                fullCleaned.recycle()
+                fullCleaned?.recycle()
             }
         }
     }

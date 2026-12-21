@@ -248,6 +248,7 @@ internal data class ContourMoatFlatBackground(
 
 internal const val CONTOUR_MOAT_INNER_RADIUS = 3
 internal const val CONTOUR_MOAT_OUTER_RADIUS = 7
+internal const val CONTOUR_MOAT_BORDER_PRESERVE_LUM = 140.0
 
 private const val CONTOUR_MOAT_MIN_UNMASKED_CORE = 32
 private const val CONTOUR_MOAT_MIN_CORE_SUPPORT = 0.10
@@ -511,6 +512,7 @@ internal fun classifyContourMoatFlatBackground(
     var nearCount = 0
     val qNear = IntArray(4)
     var hasChromaticOutlier = false
+    var hasDarkBorderOutlier = false
     var inlierSumR = 0L
     var inlierSumG = 0L
     var inlierSumB = 0L
@@ -542,6 +544,9 @@ internal fun classifyContourMoatFlatBackground(
                 chroma <= CONTOUR_MOAT_TIER2_DARK_BORDER_MAX_CHROMA
             if (chroma > CONTOUR_MOAT_TIER2_MAX_OUTLIER_CHROMA && !isDarkBorderTint) {
                 hasChromaticOutlier = true
+            }
+            if (0.299 * r + 0.587 * g + 0.114 * b < CONTOUR_MOAT_BORDER_PRESERVE_LUM) {
+                hasDarkBorderOutlier = true
             }
         }
     }
@@ -589,7 +594,7 @@ internal fun classifyContourMoatFlatBackground(
             val inlierMeanLum = 0.299 * inlierMeanR + 0.587 * inlierMeanG + 0.114 * inlierMeanB
             return ContourMoatFlatBackground(
                 FlatBackground(medArgb, inlierMaxStd.toFloat(), inlierMeanLum.toFloat()),
-                preserveDarkBorderAtOuterHalo = true,
+                preserveDarkBorderAtOuterHalo = hasDarkBorderOutlier,
             )
         }
     }

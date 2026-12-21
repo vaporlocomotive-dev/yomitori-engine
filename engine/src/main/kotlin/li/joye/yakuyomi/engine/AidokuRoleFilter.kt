@@ -162,10 +162,21 @@ internal object AidokuRoleFilter {
         val cps = codePoints(text)
         val letters = cps.count(::isLetterOrDigit)
         val alphaLetters = cps.filter { Character.isLetter(it) }
-        val nonWs = cps.filter { !Character.isWhitespace(it) }
+        val marks = cps.filter { !Character.isWhitespace(it) }
         val hasQuote = text.any { it == '「' || it == '」' || it == '『' || it == '』' }
-        if ((!hasQuote && block.role == AidokuRole.SFX && letters < SFX_SPEECH_LETTERS) ||
-            (!hasQuote && alphaLetters.isEmpty() && nonWs.isNotEmpty())
+        val maxSide = max(block.bounds.width, block.bounds.height)
+        val minSide = min(block.bounds.width, block.bounds.height)
+        if (!hasQuote && (
+                (block.role == AidokuRole.SFX && letters < SFX_SPEECH_LETTERS) ||
+                    (
+                        letters == 0 &&
+                            marks.isNotEmpty() &&
+                            (
+                                block.detectedBalloon == null ||
+                                    (marks.size == 1 && maxSide <= 1.5 * minSide)
+                                )
+                        )
+                )
         ) {
             return true
         }

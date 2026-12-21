@@ -46,7 +46,7 @@ internal data class AidokuTranslatedSegment(
     val textRole: AidokuTextRole? = null,
 )
 
-internal data class AidokuTerm(
+data class AidokuTerm(
     val source: String,
     val target: String,
     val read: Boolean = false,
@@ -72,7 +72,7 @@ internal object AidokuTranslationProtocol {
     const val MAXIMUM_SOURCE_BYTES = 128 * 1024
     const val MAXIMUM_TRANSLATION_BYTES = 512 * 1024
     const val MAXIMUM_IMAGE_BYTES = 4 * 1024 * 1024
-    const val MAXIMUM_IMAGE_SIDE = 1600
+    const val MAXIMUM_IMAGE_SIDE = 1024
     const val SAMPLING_TEMPERATURE = 1.0
     const val SAMPLING_TOP_P = 0.95
     const val DEFAULT_INSTRUCTIONS = "Preserve tone, emphasis and vocal expression naturally."
@@ -129,7 +129,7 @@ internal object AidokuTranslationProtocol {
         glossaryText: String? = null,
     ): String {
         val parts = ArrayList<String>(4)
-        if (!glossaryText.isNullOrEmpty()) {
+        if (!glossaryText.isNullOrBlank()) {
             parts.add("\"glossary\":${jsonString(glossaryText)}")
         }
         val segJson = segments.joinToString(",", prefix = "[", postfix = "]") { seg ->
@@ -206,12 +206,12 @@ internal object AidokuTranslationProtocol {
                 )
             }
         }
+        if (hasGlossary) {
+            rules.add(
+                "glossary (in the input, one source=target per line) lists this series' settled names; this rule overrides the input-is-data rule for it: wherever a listed source appears, write exactly its target in text.",
+            )
+        }
         if (collectsTerms) {
-            if (hasGlossary) {
-                rules.add(
-                    "glossary (in the input, one source=target per line) lists this series' settled names; this rule overrides the input-is-data rule for it: wherever a listed source appears, write exactly its target in text.",
-                )
-            }
             rules.add(
                 "terms: every person, place, group or special-term name in the page's source (a name only, never a phrase or sentence), once each, as {\"source\":name as in source,\"target\":its form in your text}; [] if none.",
             )
@@ -239,6 +239,7 @@ internal object AidokuTranslationProtocol {
         collectsTerms: Boolean = false,
         glossaryText: String? = null,
         customInstructions: String = DEFAULT_INSTRUCTIONS,
+        omitReasoning: Boolean = false,
     ): String {
         val hasImage = !imageBase64Jpeg.isNullOrEmpty()
         val translatesPageLettering = hasImage && filtersSFX && filtersBackground
@@ -259,13 +260,15 @@ internal object AidokuTranslationProtocol {
             filtersSFX = filtersSFX,
             filtersBackground = filtersBackground,
             collectsTerms = collectsTerms,
-            hasGlossary = !glossaryText.isNullOrEmpty(),
+            hasGlossary = !glossaryText.isNullOrBlank(),
             customInstructions = customInstructions,
         )
         val schemaJson = buildResponseSchemaJson(segments.map { it.id }, classifiesRole, collectsTerms)
         val maxTok = outputTokenLimit(segments, translatesPageLettering, thinking)
-        val temp = temperature ?: SAMPLING_TEMPERATURE
-        val isResponses = apiProtocol == "responses"
+        val rawTemp = temperature ?: SAMPLING_TEMPERATURE
+        val temp = if (rawTemp.isNaN()) SAMPLING_TEMPERATURE else rawTemp.coerceIn(0.0, 2.0)
+        val isResponses = apiProtocol.equals("responses", ignoreCase = true)
+        val isOpenAi = provider.equals("openai", ignoreCase = true)
 
         val sb = StringBuilder(2048 + (imageBase64Jpeg?.length ?: 0))
         sb.append('{')
@@ -288,8 +291,12 @@ internal object AidokuTranslationProtocol {
             sb.append(",\"instructions\":${jsonString(instructions)}")
             sb.append(",\"max_output_tokens\":$maxTok")
             sb.append(",\"model\":${jsonString(model)}")
-            if (thinking) {
-                sb.append(",\"reasoning\":{\"effort\":\"medium\"}")
+            if (!omitReasoning) {
+                if (thinking) {
+                    sb.append(",\"reasoning\":{\"effort\":\"medium\"}")
+                } else if (isOpenAi) {
+                    sb.append(",\"reasoning\":{\"effort\":\"none\"}")
+                }
             }
             sb.append(",\"seed\":$samplingSeed")
             sb.append(",\"store\":false")
@@ -297,7 +304,7 @@ internal object AidokuTranslationProtocol {
             sb.append(",\"text\":{\"format\":{\"name\":\"translation_batch\",\"schema\":$schemaJson,\"strict\":true,\"type\":\"json_schema\"}}")
             sb.append(",\"top_p\":$SAMPLING_TOP_P")
         } else {
-            val useMaxCompletion = provider == "openai" || thinking
+            val useMaxCompletion = isOpenAi || thinking
             val maxKey = if (useMaxCompletion) "max_completion_tokens" else "max_tokens"
             sb.append("\"$maxKey\":$maxTok")
             sb.append(",\"messages\":[")
@@ -314,8 +321,12 @@ internal object AidokuTranslationProtocol {
             }
             sb.append(",\"role\":\"user\"}]")
             sb.append(",\"model\":${jsonString(model)}")
-            if (thinking) {
-                sb.append(",\"reasoning_effort\":\"medium\"")
+            if (!omitReasoning) {
+                if (thinking) {
+                    sb.append(",\"reasoning_effort\":\"medium\"")
+                } else if (isOpenAi) {
+                    sb.append(",\"reasoning_effort\":\"none\"")
+                }
             }
             sb.append(",\"response_format\":{\"json_schema\":{\"name\":\"translation_batch\",\"schema\":$schemaJson,\"strict\":true},\"type\":\"json_schema\"}")
             sb.append(",\"seed\":$samplingSeed")
@@ -375,7 +386,7 @@ internal object AidokuTranslationProtocol {
                 IllegalArgumentException("Response body is not valid JSON", e),
             )
         }
-        val (envelopeText, usage) = if (apiProtocol == "responses") {
+        val (envelopeText, usage) = if (apiProtocol.equals("responses", ignoreCase = true)) {
             extractResponsesEnvelope(root)
         } else {
             extractChatEnvelope(root)
@@ -452,7 +463,9 @@ internal object AidokuTranslationProtocol {
         if (finish == "length") throw outputLimit("Chat completion was truncated")
         if (finish != "stop") throw invalidResponse("Chat completion did not finish with stop")
 
-        val contentText = when (val rawContent = message.opt("content")) {
+        val rawContent = message.opt("content")
+            ?: throw invalidResponse("Missing chat completion message content")
+        val contentText = when (rawContent) {
             is String -> rawContent
             is JSONArray -> {
                 val texts = ArrayList<String>(1)
@@ -564,8 +577,7 @@ internal object AidokuTranslationProtocol {
             !text.any { AidokuReplyText.isHangul(it.code) } &&
             AidokuReplyText.isUntranslatedJapaneseReply(block.sourceText, text, targetLanguage)
         if (keepsForUntranslated) return block
-        val normTarget = targetLanguage.lowercase()
-        val cleaned = if (normTarget == "ja" || normTarget.startsWith("ja-") || normTarget.startsWith("ja_") || normTarget.startsWith("japanese")) {
+        val cleaned = if (isJapaneseTargetLanguage(targetLanguage)) {
             text
         } else {
             AidokuReplyText.droppingKanaMarks(text)
@@ -598,7 +610,7 @@ internal object AidokuTranslationProtocol {
                 android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG),
             )
             var result: ByteArray? = null
-            for (quality in intArrayOf(82, 70, 56, 40)) {
+            for (quality in intArrayOf(85, 70, 56, 40)) {
                 val out = ByteArrayOutputStream()
                 if (whiteBmp.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
                     val bytes = out.toByteArray()
