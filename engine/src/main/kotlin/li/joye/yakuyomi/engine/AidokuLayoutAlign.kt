@@ -101,9 +101,9 @@ internal object AidokuLayoutAlign {
             return true
         }
         if (!clear(placed)) return
-        val baseAligned = alignedPairs(ctx, placed, blocks, plan, page)
 
         for (group in groups) {
+            val baseAligned = alignedPairs(ctx, placed, blocks, plan, page)
             val size = group.minOfOrNull { placed[it].fontPixels } ?: 0.0
             val cap = group.minOfOrNull { plan.caps[it] } ?: 0.0
             val candidates = AidokuCohort.STEPS.map { floor(cap * it * 4.0) / 4.0 }.filter { it > size + 0.01 }

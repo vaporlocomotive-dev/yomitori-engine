@@ -632,9 +632,10 @@ class LlmTranslator(
                     val unusable = isUnusableReplyFailure(err)
                     val transient = isServerOrNetworkFailure(err)
                     val allowAutoSeedRetry = autoSeedRetryOnUnusable && maxRetries == 0 && unusable && retryIdx == 0
+                    val retryAfterMs = (translationFailureCause(err) as? HttpStatusFailure)?.retryAfterMillis ?: 0L
                     val canRetry = when {
                         aidokuMode && maxRetries == 0 -> allowAutoSeedRetry
-                        else -> (unusable || transient) && retryIdx < effectiveMaxRetries
+                        else -> (unusable || transient) && retryIdx < effectiveMaxRetries && retryAfterMs <= 10_000L
                     }
                     if (!canRetry) throw err
                     seed += 1
@@ -676,15 +677,18 @@ class LlmTranslator(
             val fbPreset = LlmProviders.byId(fb.provider)
             val fbProtocol = fb.apiProtocol.ifBlank { "chat_completions" }
             val fbBase = LlmProviders.endpointUrlOf(fbPreset, fb.apiBase, fbProtocol)
-            val primaryPreset = LlmProviders.byId(cfg.provider)
-            val primaryBase = LlmProviders.endpointUrlOf(primaryPreset, cfg.apiBase, primaryProtocol)
-            val primaryUrl = primaryBase.toHttpUrlOrNull()
-            val fbUrl = fbBase.toHttpUrlOrNull()
-            val sameOrigin = primaryUrl != null && fbUrl != null &&
+            val fbUrl = fbBase.trim().toHttpUrlOrNull()
+            val sameOrigin = fbUrl != null &&
                 primaryUrl.scheme == fbUrl.scheme &&
                 primaryUrl.host == fbUrl.host &&
                 primaryUrl.port == fbUrl.port
             val fbKey = fallbackApiKey ?: if (sameOrigin) apiKey else ""
+            try {
+                LlmProviders.validateLlmEndpointUrl(fbBase, fbPreset.id, fbKey.isNotBlank())
+            } catch (_: Exception) {
+                // Preserve the primary failure when the fallback endpoint is invalid.
+                throw err
+            }
             attemptModel(
                 provider = fbPreset.id,
                 apiBase = fbBase,

@@ -207,14 +207,11 @@ class Inpainter private constructor(
                     val bounds = segResult.extendedBounds[region]
                         ?: removalBounds(region, cfg.bboxPad.coerceAtLeast(0) + radius, w, h)
                     bounds?.let { candidateBounds ->
-                        val rectBackground = flatBackground(page, textMask, candidateBounds) ?: run {
-                            // Padding may touch an edge although every pixel to remove has a complete
-                            // source collar. Keep prior evidence when valid; otherwise evaluate the
-                            // actual mask support with the same strict RGB/spatial requirements.
-                            activeMaskBounds(maskPx, w, candidateBounds)?.takeIf { it != candidateBounds }?.let { support ->
-                                flatBackground(page, textMask, support)
-                            }
-                        } ?: flatBackgroundFromMask(page, maskPx, w, candidateBounds)
+                        val support = activeMaskBounds(maskPx, w, candidateBounds)
+                            ?.takeIf { it != candidateBounds }
+                        val rectBackground = flatBackground(page, textMask, candidateBounds)
+                            ?: support?.let { flatBackground(page, textMask, it) }
+                            ?: flatBackgroundFromMask(page, maskPx, w, support ?: candidateBounds)
                         val contourMoat = if (rectBackground == null) {
                             contourMoatPlan(
                                 page = page,
@@ -820,6 +817,10 @@ class Inpainter private constructor(
         for (y in 0 until height step BITMAP_CHUNK_ROWS) {
             val rows = minOf(BITMAP_CHUNK_ROWS, height - y)
             page.getPixels(pixels, 0, bounds.width, bounds.left, bounds.top + y, bounds.width, rows)
+            val count = bounds.width * rows
+            for (i in 0 until count) {
+                if ((pixels[i] ushr 24) != 255) return null
+            }
             textMask.getPixels(text, 0, bounds.width, bounds.left, bounds.top + y, bounds.width, rows)
             for (dy in 0 until rows) {
                 evidence.observeRow(y + dy, pixels, text, dy * bounds.width)

@@ -106,8 +106,11 @@ class AidokuGlossary(
             if (entry.display == null) entry.display = displayForm(term.source, source)
         }
         if (entries.size > MAXIMUM_ENTRIES) {
-            fun kept(entry: Entry): Int =
-                if (entry.votes.values.any { it >= 2 } || entry.pinned != null || entry.hidden) 1 else 0
+            fun kept(entry: Entry): Int = when {
+                entry.pinned != null || entry.hidden -> 2
+                entry.votes.values.any { it >= 2 } -> 1
+                else -> 0
+            }
             val order = entries.entries.sortedWith(compareBy({ kept(it.value) }, { it.value.lastPage }))
             val dropCount = entries.size - MAXIMUM_ENTRIES
             for (i in 0 until min(dropCount, order.size)) {

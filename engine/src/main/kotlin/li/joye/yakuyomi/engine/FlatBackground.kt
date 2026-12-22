@@ -30,9 +30,11 @@ internal class FlatBackgroundEvidence(
     } else {
         IntArray(0)
     }
+    private var transparentSample = false
 
     fun observe(x: Int, y: Int, argb: Int, text: Boolean) {
         if (!usable) return
+        if (!text && (argb ushr 24) != 255) transparentSample = true
         val innerX = x >= collar && x < width - collar
         val innerY = y >= collar && y < height - collar
         val group = when {
@@ -93,7 +95,10 @@ internal class FlatBackgroundEvidence(
             val i = offset + x
             if ((text[i] and 0xFF) > 127) continue
             val argb = pixels[i]
-            if ((argb ushr 24) != 255) continue
+            if ((argb ushr 24) != 255) {
+                transparentSample = true
+                continue
+            }
             val r = (argb ushr 16) and 255
             val g = (argb ushr 8) and 255
             val b = argb and 255
@@ -106,7 +111,7 @@ internal class FlatBackgroundEvidence(
     }
 
     fun classify(): FlatBackground? {
-        if (!usable || all.count < MIN_SAMPLES) return null
+        if (!usable || transparentSample || all.count < MIN_SAMPLES) return null
         // Dense glyphs can cover most of an interior cell. Permit that only with substantial
         // absolute evidence in every cell; a few white holes cannot classify a near-solid mask.
         for (cell in cells) {

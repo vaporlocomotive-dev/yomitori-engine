@@ -144,15 +144,26 @@ class Pipeline(
     override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult =
         processPage(original, analysis, TranslationPromptOptions.EMPTY, cfg.readingDirection, null)
 
-    override fun contextForOptions(options: TranslationPromptOptions): TranslationContext? {
-        if (options.isEmpty()) return translationContext
+    override fun contextForOptions(options: TranslationPromptOptions): TranslationContext? =
+        contextForOptions(options, cfg.readingDirection)
+
+    /**
+     * Context for a call that supplies an effective per-call [readingDirection] distinct from
+     * [EngineConfig.readingDirection]. Saved-context guards must compare the direction actually
+     * passed to [translatePageWithReadingDirection] / [resumePageWithReadingDirection].
+     */
+    fun contextForOptions(
+        options: TranslationPromptOptions,
+        readingDirection: AidokuReadingDirection,
+    ): TranslationContext? {
+        if (options.isEmpty() && readingDirection == cfg.readingDirection) return translationContext
         return try {
             TranslationContext.forPipeline(
                 translator?.translationContext(options),
                 ocr.intentionalFilterContext,
                 cfg.translator.filterText,
                 inpainter.bboxPad,
-                cfg.readingDirection,
+                readingDirection,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -326,6 +337,11 @@ class Pipeline(
                                         detectedLines = detector.detectLinesOnlyAnalysis(bandInput)
                                         accDetectMs += System.currentTimeMillis() - tDet
                                         context.ensureActive()
+                                        if (detectedLines.isEmpty()) {
+                                            layoutJob.cancel()
+                                            grayJob.cancel()
+                                            return@coroutineScope
+                                        }
                                         val frags = detectedLines.mapIndexed { idx, ln -> AidokuLine.fromTextLine(idx, ln) }
                                         if (frags.isNotEmpty()) {
                                             speculativeS3 = async(Dispatchers.Default) {
@@ -342,7 +358,6 @@ class Pipeline(
                                         grayPrecomputed = grayJob.await()
                                         context.ensureActive()
                                         totalDetectedLines += detectedLines.size
-                                        if (detectedLines.isEmpty()) return@coroutineScope
 
                                         stage = "ocr"
                                         val tOcr = System.currentTimeMillis()
@@ -415,8 +430,8 @@ class Pipeline(
                                                     lineIdOffset = lineIdCursor,
                                                 ),
                                             )
-                                            lineIdCursor += blk.erasableLines.size + 4
                                         }
+                                        lineIdCursor += (withInterior.flatMap { it.erasableLines }.maxOfOrNull { it.id }?.coerceAtLeast(-1) ?: -1) + 1
                                         blockIdCursor += (withInterior.maxOfOrNull { it.id } ?: -1) + 1
                                         orderCursor += (withInterior.maxOfOrNull { it.readingOrder } ?: -1) + 1
                                     } else {
@@ -523,8 +538,8 @@ class Pipeline(
                                                     lineIdOffset = lineIdCursor,
                                                 ),
                                             )
-                                            lineIdCursor += blk.erasableLines.size + 4
                                         }
+                                        lineIdCursor += (withInterior.flatMap { it.erasableLines }.maxOfOrNull { it.id }?.coerceAtLeast(-1) ?: -1) + 1
                                         blockIdCursor += (withInterior.maxOfOrNull { it.id } ?: -1) + 1
                                         orderCursor += (withInterior.maxOfOrNull { it.readingOrder } ?: -1) + 1
                                     }
@@ -1061,6 +1076,10 @@ class Pipeline(
                     // A resumed journal needs final progress even when every newly resolved group was
                     // intentionally kept. Returning Skipped would leave its old pending state open.
                     if (translatedCount == 0 && !hasPending && previous == null) {
+                        currentCoroutineContext().ensureActive()
+                        if (glossary != null) {
+                            pendingGlossaryTerms?.let(glossary::record)
+                        }
                         val skippedAnalysis = PageAnalysis(ensureMaskOrBlank(), regions, progress)
                         currentCoroutineContext().ensureActive()
                         transferRequested = true

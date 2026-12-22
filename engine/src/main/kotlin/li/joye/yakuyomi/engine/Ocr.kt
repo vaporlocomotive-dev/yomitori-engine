@@ -201,9 +201,12 @@ class Ocr(
     ): Set<TextLine> {
         val context = currentCoroutineContext()
         return AnalysisRgb.acquire(page) { context.ensureActive() }.use { input ->
-            recognizeAnalysis(input, lines, bicubic)
+            recognizeAnalysis(input, lines.filter { isValidQuad(it.quad) }, bicubic)
         }
     }
+
+    private fun isValidQuad(quad: List<Pt>): Boolean =
+        quad.size == 4 && quad.all { it.x.isFinite() && it.y.isFinite() }
 
     /** Borrow a page-owned RGB view rather than scanning the same opaque page for every stage. */
     internal suspend fun recognizeAnalysis(
@@ -311,7 +314,7 @@ class Ocr(
         var failure: Throwable? = null
         try {
             if (cfg.concurrent && lines.size > 1) {
-                val sem = Semaphore(cfg.concurrency.coerceAtLeast(1))
+                val sem = ppocrSemaphore
                 lines.mapIndexed { index, line ->
                     async(Dispatchers.Default) { sem.withPermit { recognizeLine(index, line) } }
                 }.awaitAll().filterNotNull().toSet()
@@ -428,14 +431,16 @@ class Ocr(
         val tensor = AidokuPpocrRecognizer.prepareFromBitmap(input.bitmap, plan) ?: return null
         val topIds = IntArray(tensor.timeSteps * NcnnBackend.PPOCR_TOP_K)
         val topProbs = FloatArray(tensor.timeSteps * NcnnBackend.PPOCR_TOP_K)
-        forwardPpocrTop4(
-            tensor.chw,
-            tensor.bucketWidth,
-            AidokuPpocrRecognizer.TARGET_HEIGHT,
-            tensor.timeSteps,
-            topIds,
-            topProbs,
-        )
+        ppocrSemaphore.withPermit {
+            forwardPpocrTop4(
+                tensor.chw,
+                tensor.bucketWidth,
+                AidokuPpocrRecognizer.TARGET_HEIGHT,
+                tensor.timeSteps,
+                topIds,
+                topProbs,
+            )
+        }
         return AidokuPpocrRecognizer.decodeTop4WithSpans(
             topIds = topIds,
             topProbs = topProbs,
@@ -545,7 +550,7 @@ class Ocr(
             }
 
             if (cfg.concurrent && lines.size > 1) {
-                val sem = Semaphore(cfg.concurrency.coerceAtLeast(1))
+                val sem = ppocrSemaphore
                 lines.mapIndexed { idx, line ->
                     async(Dispatchers.Default) { sem.withPermit { processLine(idx, line) } }
                 }.awaitAll().filterNotNull().toSet()
@@ -1453,6 +1458,7 @@ class Ocr(
 
     /** 對齊 generic.py:sort_pnts —— 回傳排序後 4 點與是否直書。 */
     private fun sortPnts(quad: List<Pt>): Pair<List<Pt>, Boolean> {
+        require(isValidQuad(quad)) { "OCR quad must contain four finite points (got ${quad.size})" }
         val n = quad.size
         var best0 = 0
         var best1 = 0

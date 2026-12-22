@@ -152,6 +152,9 @@ internal object AidokuRemovalMask {
         val bitmap = input.bitmap
         val pageW = bitmap.width
         val pageH = bitmap.height
+        require(pageW > 0 && pageH > 0 && pageW.toLong() * pageH.toLong() <= AidokuImagePixelCap.MAX_PIXELS) {
+            "Mask dimensions exceed pixel budget: ${pageW}x$pageH"
+        }
         val tightBytes = ByteArray(pageW * pageH)
         val refinedErased = buildMaskBytes(
             bitmap = bitmap,
@@ -219,6 +222,9 @@ internal object AidokuRemovalMask {
         val bitmap = input.bitmap
         val pageW = bitmap.width
         val pageH = bitmap.height
+        require(pageW > 0 && pageH > 0 && pageW.toLong() * pageH.toLong() <= AidokuImagePixelCap.MAX_PIXELS) {
+            "Mask dimensions exceed pixel budget: ${pageW}x$pageH"
+        }
         val maskBytes = ByteArray(pageW * pageH)
         val refinedErased = buildMaskBytes(
             bitmap = bitmap,

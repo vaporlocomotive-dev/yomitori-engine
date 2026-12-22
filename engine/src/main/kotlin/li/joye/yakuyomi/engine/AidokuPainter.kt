@@ -134,8 +134,23 @@ internal object AidokuPainter {
             first to placed
         } catch (_: ProtectedPixelOverlap) {
             first.recycle()
+            val byId = blocks.associateBy { it.id }
+            val borderEnabled = renderConfig?.fontBorder != false
+            val maxHaloEm = maxOf(HOUSE_HALO_EM, LARGE_HALO_EM, 0.1)
+            val maxReach = placed.mapNotNull { item ->
+                val block = byId[item.blockID] ?: return@mapNotNull null
+                val stroke = AidokuLayout.strokeWidth(block, item.fontPixels, renderConfig)
+                val halo = maxOf(stroke, maxOf(2.0, item.fontPixels * maxHaloEm))
+                val painted = if (borderEnabled) halo * OUTLINE_SCALE else 0.0
+                2.0 + painted
+            }.maxOrNull() ?: 2.0
             val fixed = protectedBounds.map {
-                AidokuRect(it.left.toDouble(), it.top.toDouble(), it.right.toDouble(), it.bottom.toDouble())
+                AidokuRect(
+                    it.left.toDouble() - maxReach,
+                    it.top.toDouble() - maxReach,
+                    it.right.toDouble() + maxReach,
+                    it.bottom.toDouble() + maxReach,
+                )
             }
             val retriedPlaced = AnalysisRgb.acquire(background).use { rgb ->
                 AidokuLayout.place(
@@ -408,15 +423,36 @@ internal object AidokuPainter {
         if (frame.width < 1.0 || frame.height < 1.0 || !frame.minX.isFinite() || !frame.minY.isFinite()) {
             return emptyList()
         }
-        val samples = ArrayList<AidokuRGB>(25)
+        val xs = IntArray(25)
+        val ys = IntArray(25)
+        val count = ArrayList<Int>(25)
+        var minX = Int.MAX_VALUE
+        var minY = Int.MAX_VALUE
+        var maxX = Int.MIN_VALUE
+        var maxY = Int.MIN_VALUE
         for (i in 0 until 5) {
             for (j in 0 until 5) {
                 val x = (frame.minX + frame.width * (i + 0.5) / 5.0).toInt()
                 val y = (frame.minY + frame.height * (j + 0.5) / 5.0).toInt()
                 if (x !in 0 until source.width || y !in 0 until source.height) continue
-                val px = source.readArgb(x, y, 1, 1)[0]
-                samples.add(AidokuRGB((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF))
+                val idx = count.size
+                count.add(idx)
+                xs[idx] = x
+                ys[idx] = y
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
             }
+        }
+        if (count.isEmpty()) return emptyList()
+        val boxW = maxX - minX + 1
+        val boxH = maxY - minY + 1
+        val argb = source.readArgb(minX, minY, boxW, boxH)
+        val samples = ArrayList<AidokuRGB>(count.size)
+        for (idx in count) {
+            val px = argb[(ys[idx] - minY) * boxW + (xs[idx] - minX)]
+            samples.add(AidokuRGB((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF))
         }
         return samples
     }

@@ -93,7 +93,7 @@ internal object AidokuTranslationProtocol {
     ).joinToString(" ")
 
     private val TEXT_ROLE_VALUES = AidokuTextRole.entries.map { it.wireValue }
-    private val RAW_CONTROL_CHAR_REGEX = Regex("""[\u0000-\u001F]""")
+    private val RAW_CONTROL_CHAR_REGEX = Regex("""[\u0001-\u001F]""")
 
     fun isAutomaticSource(identifier: String): Boolean =
         identifier.isBlank() || identifier.equals("auto", ignoreCase = true)
@@ -265,10 +265,17 @@ internal object AidokuTranslationProtocol {
         )
         val schemaJson = buildResponseSchemaJson(segments.map { it.id }, classifiesRole, collectsTerms)
         val maxTok = outputTokenLimit(segments, translatesPageLettering, thinking)
+        val paramRule = LlmProviders.ruleFor(provider, model)
         val rawTemp = temperature ?: SAMPLING_TEMPERATURE
-        val temp = if (rawTemp.isNaN()) SAMPLING_TEMPERATURE else rawTemp.coerceIn(0.0, 2.0)
+        val temp = if (rawTemp.isNaN()) {
+            SAMPLING_TEMPERATURE
+        } else {
+            rawTemp.coerceIn(paramRule.temperatureRange.start, paramRule.temperatureRange.endInclusive)
+        }
         val isResponses = apiProtocol.equals("responses", ignoreCase = true)
         val isOpenAi = provider.equals("openai", ignoreCase = true)
+        val openAiOffEffort = (paramRule.thinkingOff["reasoning_effort"] as? String)
+            ?: if (paramRule.temperature) "none" else null
 
         val sb = StringBuilder(2048 + (imageBase64Jpeg?.length ?: 0))
         sb.append('{')
@@ -294,15 +301,19 @@ internal object AidokuTranslationProtocol {
             if (!omitReasoning) {
                 if (thinking) {
                     sb.append(",\"reasoning\":{\"effort\":\"medium\"}")
-                } else if (isOpenAi) {
-                    sb.append(",\"reasoning\":{\"effort\":\"none\"}")
+                } else if (isOpenAi && openAiOffEffort != null) {
+                    sb.append(",\"reasoning\":{\"effort\":\"$openAiOffEffort\"}")
                 }
             }
             sb.append(",\"seed\":$samplingSeed")
             sb.append(",\"store\":false")
-            sb.append(",\"temperature\":$temp")
+            if (paramRule.temperature) {
+                sb.append(",\"temperature\":$temp")
+            }
             sb.append(",\"text\":{\"format\":{\"name\":\"translation_batch\",\"schema\":$schemaJson,\"strict\":true,\"type\":\"json_schema\"}}")
-            sb.append(",\"top_p\":$SAMPLING_TOP_P")
+            if (paramRule.temperature) {
+                sb.append(",\"top_p\":$SAMPLING_TOP_P")
+            }
         } else {
             val useMaxCompletion = isOpenAi || thinking
             val maxKey = if (useMaxCompletion) "max_completion_tokens" else "max_tokens"
@@ -324,15 +335,17 @@ internal object AidokuTranslationProtocol {
             if (!omitReasoning) {
                 if (thinking) {
                     sb.append(",\"reasoning_effort\":\"medium\"")
-                } else if (isOpenAi) {
-                    sb.append(",\"reasoning_effort\":\"none\"")
+                } else if (isOpenAi && openAiOffEffort != null) {
+                    sb.append(",\"reasoning_effort\":\"$openAiOffEffort\"")
                 }
             }
             sb.append(",\"response_format\":{\"json_schema\":{\"name\":\"translation_batch\",\"schema\":$schemaJson,\"strict\":true},\"type\":\"json_schema\"}")
             sb.append(",\"seed\":$samplingSeed")
             sb.append(",\"store\":false")
-            sb.append(",\"temperature\":$temp")
-            sb.append(",\"top_p\":$SAMPLING_TOP_P")
+            if (paramRule.temperature) {
+                sb.append(",\"temperature\":$temp")
+                sb.append(",\"top_p\":$SAMPLING_TOP_P")
+            }
         }
         sb.append('}')
         return sb.toString()
@@ -386,10 +399,16 @@ internal object AidokuTranslationProtocol {
                 IllegalArgumentException("Response body is not valid JSON", e),
             )
         }
-        val (envelopeText, usage) = if (apiProtocol.equals("responses", ignoreCase = true)) {
-            extractResponsesEnvelope(root)
-        } else {
-            extractChatEnvelope(root)
+        val (envelopeText, usage) = try {
+            if (apiProtocol.equals("responses", ignoreCase = true)) {
+                extractResponsesEnvelope(root)
+            } else {
+                extractChatEnvelope(root)
+            }
+        } catch (e: ClassifiedTranslationFailure) {
+            throw e
+        } catch (e: Exception) {
+            throw invalidResponse("Invalid response envelope", e)
         }
         val (segments, terms) = parseTranslationEnvelope(
             envelopeText = envelopeText,
@@ -419,19 +438,23 @@ internal object AidokuTranslationProtocol {
         val output = root.optJSONArray("output") ?: throw invalidResponse("Missing Responses API output array")
         val texts = ArrayList<String>(1)
         for (i in 0 until output.length()) {
-            val item = output.optJSONObject(i) ?: continue
+            val item = output.optJSONObject(i)
+                ?: throw invalidResponse("Responses API output item is not an object")
             val itemStatus = if (item.has("status") && !item.isNull("status")) item.optString("status") else null
             if (itemStatus != null && itemStatus != "completed") {
                 throw invalidResponse("Responses API output item did not complete")
             }
             val content = item.optJSONArray("content") ?: continue
             for (j in 0 until content.length()) {
-                val part = content.optJSONObject(j) ?: continue
+                val part = content.optJSONObject(j)
+                    ?: throw invalidResponse("Responses API content part is not an object")
                 if (part.optString("type") == "refusal" || (!part.isNull("refusal") && part.optString("refusal").isNotEmpty())) {
                     throw invalidResponse("Translation refused")
                 }
                 if (part.optString("type") == "output_text" && part.has("text") && !part.isNull("text")) {
-                    texts.add(part.getString("text"))
+                    val text = part.opt("text") as? String
+                        ?: throw invalidResponse("Responses API output_text is not a string")
+                    texts.add(text)
                 }
             }
         }
@@ -447,8 +470,10 @@ internal object AidokuTranslationProtocol {
         var choice0: JSONObject? = null
         var count0 = 0
         for (i in 0 until choices.length()) {
-            val ch = choices.optJSONObject(i) ?: continue
-            if (ch.optInt("index", -1) == 0) {
+            val ch = choices.optJSONObject(i)
+                ?: throw invalidResponse("Chat completion choice is not an object")
+            val index = if (ch.has("index") && !ch.isNull("index")) ch.optInt("index", -1) else 0
+            if (index == 0) {
                 choice0 = ch
                 count0++
             }
@@ -458,10 +483,16 @@ internal object AidokuTranslationProtocol {
         }
         val message = choice0.optJSONObject("message") ?: throw invalidResponse("Missing chat completion message")
         val refused = !message.isNull("refusal") && message.optString("refusal").isNotEmpty()
-        val finish = if (choice0.has("finish_reason") && !choice0.isNull("finish_reason")) choice0.optString("finish_reason") else null
+        val finish = if (choice0.has("finish_reason") && !choice0.isNull("finish_reason")) {
+            choice0.opt("finish_reason") as? String ?: throw invalidResponse("Invalid finish_reason")
+        } else {
+            ""
+        }
         if (refused || finish == "content_filter") throw invalidResponse("Translation refused")
         if (finish == "length") throw outputLimit("Chat completion was truncated")
-        if (finish != "stop") throw invalidResponse("Chat completion did not finish with stop")
+        if (finish.isNotEmpty() && finish != "stop") {
+            throw invalidResponse("Chat completion did not finish with stop")
+        }
 
         val rawContent = message.opt("content")
             ?: throw invalidResponse("Missing chat completion message content")
@@ -470,9 +501,13 @@ internal object AidokuTranslationProtocol {
             is JSONArray -> {
                 val texts = ArrayList<String>(1)
                 for (i in 0 until rawContent.length()) {
-                    val part = rawContent.optJSONObject(i) ?: continue
-                    if (part.optString("type") == "text" && part.has("text") && !part.isNull("text")) {
-                        texts.add(part.getString("text"))
+                    val part = rawContent.optJSONObject(i)
+                        ?: throw invalidResponse("Chat completion content part is not an object")
+                    val type = part.optString("type")
+                    if ((type == "text" || type == "output_text") && part.has("text") && !part.isNull("text")) {
+                        val text = part.opt("text") as? String
+                            ?: throw invalidResponse("Chat completion content text is not a string")
+                        texts.add(text)
                     }
                 }
                 if (texts.size != 1) throw invalidResponse("Expected exactly one text content part")
@@ -546,7 +581,8 @@ internal object AidokuTranslationProtocol {
             val id = item.optString("id", "")
             val text = if (item.has("text") && !item.isNull("text")) item.opt("text") as? String else null
             if (id !in expectedSet || id in accepted || text == null ||
-                text.toByteArray(Charsets.UTF_8).size > MAXIMUM_TRANSLATION_BYTES || text.isBlank()
+                text.toByteArray(Charsets.UTF_8).size > MAXIMUM_TRANSLATION_BYTES ||
+                !text.hasTranslationContent()
             ) {
                 throw invalidResponse("Structured translation contains an invalid segment")
             }
@@ -583,6 +619,9 @@ internal object AidokuTranslationProtocol {
             AidokuReplyText.droppingKanaMarks(text)
         }
         val capped = AidokuTranslationLengthCap.capped(cleaned, block.sourceText)
+        if (!capped.hasTranslationContent()) {
+            throw invalidResponse("Post-processed translation has no visible content")
+        }
         val newRole = when {
             segment.isSFX == true || segment.textRole == AidokuTextRole.SFX -> AidokuRole.SFX
             segment.textRole == AidokuTextRole.NARRATION || segment.textRole == AidokuTextRole.STORY_TEXT -> AidokuRole.NARRATION
