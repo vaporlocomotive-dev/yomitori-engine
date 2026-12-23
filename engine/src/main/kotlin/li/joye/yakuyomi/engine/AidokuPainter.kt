@@ -126,6 +126,7 @@ internal object AidokuPainter {
         baseTypeface: Typeface? = null,
         tuning: AidokuLayoutTuning = AidokuLayoutTuning(),
         renderConfig: RenderConfig? = null,
+        artRgbSource: AidokuRgbSource? = null,
     ): Pair<Bitmap, List<AidokuPlacedText>> {
         val first = paint(background, blocks, placed, measurer, baseTypeface, tuning, renderConfig)
         if (protectedBounds.isEmpty()) return first to placed
@@ -152,17 +153,30 @@ internal object AidokuPainter {
                     it.bottom.toDouble() + maxReach,
                 )
             }
-            val retriedPlaced = AnalysisRgb.acquire(background).use { rgb ->
+            val retriedPlaced = if (artRgbSource != null) {
                 AidokuLayout.place(
                     blocks = blocks,
                     pageWidth = background.width.toDouble(),
                     pageHeight = background.height.toDouble(),
                     measurer = measurer,
-                    rgbSource = AidokuBitmapRgbSource(rgb.bitmap),
+                    rgbSource = artRgbSource,
                     tuning = tuning,
                     renderConfig = renderConfig,
                     fixedObstacles = fixed,
                 )
+            } else {
+                AnalysisRgb.acquire(background).use { rgb ->
+                    AidokuLayout.place(
+                        blocks = blocks,
+                        pageWidth = background.width.toDouble(),
+                        pageHeight = background.height.toDouble(),
+                        measurer = measurer,
+                        rgbSource = AidokuBitmapRgbSource(rgb.bitmap),
+                        tuning = tuning,
+                        renderConfig = renderConfig,
+                        fixedObstacles = fixed,
+                    )
+                }
             }
             val second = paint(background, blocks, retriedPlaced, measurer, baseTypeface, tuning, renderConfig)
             try {

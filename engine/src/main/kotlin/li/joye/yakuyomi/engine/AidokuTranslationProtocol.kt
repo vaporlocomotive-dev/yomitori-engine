@@ -81,6 +81,9 @@ internal object AidokuTranslationProtocol {
     private const val IMAGE_INSTRUCTIONS =
         "Use the full-page image to correct OCR errors in source, translate it, then set each ID's type. box_2d=[y1,x1,y2,x2] locates its text on a 0..1000 integer grid."
 
+    private const val IMAGE_INSTRUCTIONS_NO_ROLE =
+        "Use the full-page image to correct OCR errors in source and translate it. box_2d=[y1,x1,y2,x2] locates its text on a 0..1000 integer grid."
+
     private val PAGE_ROLE_DESCRIPTIONS = listOf(
         "background=incidental text on depicted books/signs/screens/form fields; page indices/watermarks, broadcast/program branding and age ratings",
         "even overlaid; not speech, narration, story titles or personal correspondence. sfx=graphic sound/motion/vocal effects (描き文字) unlike regular",
@@ -191,7 +194,7 @@ internal object AidokuTranslationProtocol {
                 },
             )
         }
-        if (hasImage) rules.add(IMAGE_INSTRUCTIONS)
+        if (hasImage) rules.add(if (classifiesRole) IMAGE_INSTRUCTIONS else IMAGE_INSTRUCTIONS_NO_ROLE)
         if (classifiesRole) {
             if (translatesPageLettering && hasImage) {
                 rules.add("type: $PAGE_ROLE_DESCRIPTIONS")

@@ -138,6 +138,7 @@ object AidokuRenderer {
             measurer = measurer,
             baseTypeface = typeface,
             renderConfig = renderConfig,
+            artRgbSource = AidokuBitmapRgbSource(origRgb.bitmap),
         ).first
         out.density = cleaned.density
         return out

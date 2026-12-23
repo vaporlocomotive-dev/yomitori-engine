@@ -880,16 +880,30 @@ class Pipeline(
                 }
                 var speculativeConsumed = false
                 try {
+                    val resumeAidokuBlocks: List<AidokuBlock>? =
+                        if (aidokuBlocks == null &&
+                            previous != null &&
+                            cfg.translator.aidokuProtocol &&
+                            translator is LlmTranslator &&
+                            sources.isNotEmpty()
+                        ) {
+                            regions.mapIndexed { idx, reg -> textRegionToAidokuBlock(idx, reg) }
+                        } else {
+                            null
+                        }
+                    val protocolBlocks = aidokuBlocks ?: resumeAidokuBlocks
                     val useAidokuProtocol = cfg.translator.aidokuProtocol &&
                         translator is LlmTranslator &&
-                        aidokuBlocks != null &&
+                        protocolBlocks != null &&
                         sources.isNotEmpty()
                     var settledAidokuBlocks: List<AidokuBlock>? = aidokuBlocks
                     var pendingGlossaryTerms: List<AidokuTerm>? = null
+                    val aidokuUntranslatedIndices = HashSet<Int>()
                     val translations = if (sources.isEmpty()) {
                         emptyList()
                     } else if (useAidokuProtocol) {
-                        val blocksLocal = checkNotNull(aidokuBlocks)
+                        val blocksLocal = checkNotNull(protocolBlocks)
+                        val isFreshAidokuPass = aidokuBlocks != null
                         val readyIndices = textRegions.mapNotNull { regionIndexByRef[it] }
                         val pageW = page.width.toDouble().coerceAtLeast(1.0)
                         val pageH = page.height.toDouble().coerceAtLeast(1.0)
@@ -942,6 +956,8 @@ class Pipeline(
                             targetLanguage = cfg.translator.toLangName,
                             imageBase64Jpeg = imgB64,
                             glossaryText = null,
+                            filtersSFX = isFreshAidokuPass,
+                            filtersBackground = isFreshAidokuPass,
                             collectsTerms = glossary != null,
                             customInstructions = customInstructions,
                             glossary = glossary,
@@ -975,9 +991,14 @@ class Pipeline(
                             }
                             val applied = AidokuTranslationProtocol.applyBlockReply(origBlk, seg, cfg.translator.toLangName)
                             updatedBlocks[rIdx] = applied
+                            if (applied.translation == null) {
+                                aidokuUntranslatedIndices.add(rIdx)
+                            }
                             outList.add(applied.translation ?: origBlk.sourceText)
                         }
-                        settledAidokuBlocks = updatedBlocks
+                        if (isFreshAidokuPass) {
+                            settledAidokuBlocks = updatedBlocks
+                        }
                         outList
                     } else {
                         when (translator) {
@@ -1059,6 +1080,11 @@ class Pipeline(
                                 blk.role != AidokuRole.BACKGROUND &&
                                     blk.translation != null &&
                                     !AidokuRoleFilter.keepsSource(blk)
+                            }
+                        } else if (useAidokuProtocol && aidokuUntranslatedIndices.isNotEmpty()) {
+                            baseKept.filter { reg ->
+                                val rIdx = regionIndexByRef[reg] ?: return@filter true
+                                rIdx !in aidokuUntranslatedIndices
                             }
                         } else {
                             baseKept
@@ -1278,6 +1304,7 @@ class Pipeline(
                                 measurer = aidokuMeasurer,
                                 baseTypeface = typeface,
                                 renderConfig = cfg.render,
+                                artRgbSource = AidokuBitmapRgbSource(input.bitmap),
                             ).first
                         } else {
                             Renderer.render(requireNotNull(cleaned), regions, cfg.render, typeface, cfg.translator.toLangName)
