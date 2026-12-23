@@ -167,13 +167,14 @@ internal object AidokuTranslationProtocol {
         collectsTerms: Boolean,
         hasGlossary: Boolean,
         customInstructions: String = DEFAULT_INSTRUCTIONS,
+        isPageTranslation: Boolean = translatesPageLettering,
     ): String {
         val classifiesRole = filtersSFX || filtersBackground
         val outputKeys = if (classifiesRole) "id,text,type" else "id,text"
         val rules = ArrayList<String>()
         if (isAutomaticSource(sourceLanguage)) {
             rules.add(
-                if (translatesPageLettering) {
+                if (isPageTranslation) {
                     "You translate the lettering of one manga page into $targetLanguage. It is Japanese, Chinese (Simplified or Traditional) or English, and one page can mix them, so judge each segment on its own."
                 } else {
                     "You translate short manga metadata into $targetLanguage. Segments can be in any language; judge each on its own."
@@ -265,6 +266,7 @@ internal object AidokuTranslationProtocol {
             collectsTerms = collectsTerms,
             hasGlossary = !glossaryText.isNullOrBlank(),
             customInstructions = customInstructions,
+            isPageTranslation = true,
         )
         val schemaJson = buildResponseSchemaJson(segments.map { it.id }, classifiesRole, collectsTerms)
         val maxTok = outputTokenLimit(segments, translatesPageLettering, thinking)

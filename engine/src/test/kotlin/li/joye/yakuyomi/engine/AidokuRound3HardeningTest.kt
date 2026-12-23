@@ -112,4 +112,45 @@ class AidokuRound3HardeningTest {
         assertTrue(withRole.contains("then set each ID's type"))
         assertTrue(withRole.contains("Item keys only id,text,type"))
     }
+
+    @Test
+    fun autoSourceLanguageUsesMangaPagePreambleForTextOnlyAndResumedPages() {
+        val seg = listOf(AidokuSegmentInput("v2-block-0", "こんにちは", doubleArrayOf(0.1, 0.1, 0.2, 0.2)))
+        for (src in listOf("", "auto", "AUTO")) {
+            val textOnly = AidokuTranslationProtocol.buildRequestJson(
+                model = "gpt-test",
+                provider = "custom",
+                apiProtocol = "chat_completions",
+                sourceLanguage = src,
+                targetLanguage = "Korean",
+                segments = seg,
+                temperature = 0.3,
+                thinking = false,
+                samplingSeed = 0,
+                imageBase64Jpeg = null,
+                filtersSFX = true,
+                filtersBackground = true,
+            )
+            assertTrue("text-only auto source should use manga page lettering preamble", textOnly.contains("lettering of one manga page"))
+            assertTrue("text-only auto source must not use metadata preamble", !textOnly.contains("short manga metadata"))
+
+            val resumedWithImage = AidokuTranslationProtocol.buildRequestJson(
+                model = "gpt-test",
+                provider = "custom",
+                apiProtocol = "chat_completions",
+                sourceLanguage = src,
+                targetLanguage = "Korean",
+                segments = seg,
+                temperature = 0.3,
+                thinking = false,
+                samplingSeed = 0,
+                imageBase64Jpeg = "AAAA",
+                filtersSFX = false,
+                filtersBackground = false,
+            )
+            assertTrue("resumed auto source should use manga page lettering preamble", resumedWithImage.contains("lettering of one manga page"))
+            assertTrue("resumed auto source must not use metadata preamble", !resumedWithImage.contains("short manga metadata"))
+            assertTrue("resumed auto source with image must omit role instruction", !resumedWithImage.contains("then set each ID's type"))
+        }
+    }
 }

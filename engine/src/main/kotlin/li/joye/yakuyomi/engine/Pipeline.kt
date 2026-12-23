@@ -448,23 +448,35 @@ class Pipeline(
                                                 emptyList<AidokuLayoutRegion>() to detector.detectLinesOnlyAnalysis(bandInput)
                                             }
                                         } else {
-                                            val (lRes, detection) = if (layoutEngine != null) {
-                                                val layoutJob = async(Dispatchers.Default) {
-                                                    layoutEngine.detectAnalysis(bandInput) { context.ensureActive() }
+                                            val detMaskRef = AtomicReference<Bitmap?>(null)
+                                            try {
+                                                val (lRes, detection) = if (layoutEngine != null) {
+                                                    coroutineScope {
+                                                        val layoutJob = async(Dispatchers.Default) {
+                                                            layoutEngine.detectAnalysis(bandInput) { context.ensureActive() }
+                                                        }
+                                                        val detJob = async(Dispatchers.Default) {
+                                                            detector.detectAnalysis(bandInput).also { det ->
+                                                                detMaskRef.set(det.textMask)
+                                                            }
+                                                        }
+                                                        layoutJob.await() to detJob.await()
+                                                    }
+                                                } else {
+                                                    emptyList<AidokuLayoutRegion>() to detector.detectAnalysis(bandInput).also { det ->
+                                                        detMaskRef.set(det.textMask)
+                                                    }
                                                 }
-                                                val detJob = async(Dispatchers.Default) {
-                                                    detector.detectAnalysis(bandInput)
+                                                val ownedMask = detMaskRef.getAndSet(null) ?: detection.textMask
+                                                if (isSingleBand) {
+                                                    mask = ownedMask
+                                                } else {
+                                                    ownedMask.recycle()
                                                 }
-                                                layoutJob.await() to detJob.await()
-                                            } else {
-                                                emptyList<AidokuLayoutRegion>() to detector.detectAnalysis(bandInput)
+                                                lRes to detection.lines
+                                            } finally {
+                                                detMaskRef.getAndSet(null)?.recycle()
                                             }
-                                            if (isSingleBand) {
-                                                mask = detection.textMask
-                                            } else {
-                                                detection.textMask.recycle()
-                                            }
-                                            lRes to detection.lines
                                         }
                                         bandLayout = lay
                                         detectedLines = detLines
