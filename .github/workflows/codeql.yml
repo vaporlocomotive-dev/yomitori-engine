@@ -99,6 +99,7 @@ jobs:
             :nightread-android:compileDebugKotlin \
             :app-sandbox:compileDebugKotlin \
             --no-daemon \
+            --no-build-cache \
             --max-workers=2 \
             -Dkotlin.compiler.execution.strategy=in-process \
             --stacktrace \
