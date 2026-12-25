@@ -9,10 +9,12 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <new>
 #include <vector>
 #if defined(__aarch64__)
@@ -55,8 +57,23 @@ struct ScopedFd {
     ~ScopedFd() {
         if (fd >= 0) ::close(fd);
     }
+    int release() {
+        const int f = fd;
+        fd = -1;
+        return f;
+    }
     ScopedFd(const ScopedFd&) = delete;
     ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+struct ScopedFile {
+    FILE* fp;
+    explicit ScopedFile(FILE* f) : fp(f) {}
+    ~ScopedFile() {
+        if (fp != nullptr) ::fclose(fp);
+    }
+    ScopedFile(const ScopedFile&) = delete;
+    ScopedFile& operator=(const ScopedFile&) = delete;
 };
 } // namespace
 
@@ -77,7 +94,7 @@ static bool isProcSelfFdPath(const char* path) {
     return count >= 1;
 }
 
-static bool isValidNcnnTextParamFile(const char* path) {
+static bool readAndValidateNcnnTextParamFile(const char* path, std::unique_ptr<char[]>& outText) {
     if (path == nullptr || path[0] == '\0') return false;
     const int openFlags = isProcSelfFdPath(path) ? (O_RDONLY | O_CLOEXEC) : (O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     ScopedFd fd(::open(path, openFlags));
@@ -90,10 +107,11 @@ static bool isValidNcnnTextParamFile(const char* path) {
     if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > kMaxParamBytes) return false;
 
     const size_t expectedSize = static_cast<size_t>(st.st_size);
-    std::vector<char> buf(expectedSize);
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[expectedSize + 1]());
+    if (!buf) return false;
     size_t totalRead = 0;
     while (totalRead < expectedSize) {
-        const ssize_t n = ::read(fd.fd, buf.data() + totalRead, expectedSize - totalRead);
+        const ssize_t n = ::read(fd.fd, buf.get() + totalRead, expectedSize - totalRead);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -112,11 +130,11 @@ static bool isValidNcnnTextParamFile(const char* path) {
         break;
     }
 
-    if (std::memchr(buf.data(), '\0', buf.size()) != nullptr) return false;
+    if (std::memchr(buf.get(), '\0', expectedSize) != nullptr) return false;
 
     constexpr size_t kMaxLineBytes = 65536;
     size_t lineLen = 0;
-    for (size_t i = 0; i < buf.size(); ++i) {
+    for (size_t i = 0; i < expectedSize; ++i) {
         if (buf[i] == '\n') {
             lineLen = 0;
         } else {
@@ -129,10 +147,10 @@ static bool isValidNcnnTextParamFile(const char* path) {
         return c == ' ' || c == '\t' || c == '\r' || c == '\n';
     };
     auto parsePositiveInt = [&](size_t& pos, uint64_t maxAllowed, uint64_t& out) -> bool {
-        if (pos >= buf.size()) return false;
+        if (pos >= expectedSize) return false;
         const size_t start = pos;
         uint64_t val = 0;
-        while (pos < buf.size() && buf[pos] >= '0' && buf[pos] <= '9') {
+        while (pos < expectedSize && buf[pos] >= '0' && buf[pos] <= '9') {
             const uint64_t digit = static_cast<uint64_t>(buf[pos] - '0');
             if (val > (maxAllowed - digit) / 10) return false;
             val = val * 10 + digit;
@@ -144,23 +162,49 @@ static bool isValidNcnnTextParamFile(const char* path) {
     };
 
     size_t pos = 0;
-    while (pos < buf.size() && isAsciiSpace(buf[pos])) pos++;
+    while (pos < expectedSize && isAsciiSpace(buf[pos])) pos++;
 
     uint64_t magic = 0;
     if (!parsePositiveInt(pos, 7767517ULL, magic) || magic != 7767517ULL) return false;
-    if (pos >= buf.size() || !isAsciiSpace(buf[pos])) return false;
+    if (pos >= expectedSize || !isAsciiSpace(buf[pos])) return false;
 
-    while (pos < buf.size() && isAsciiSpace(buf[pos])) pos++;
+    while (pos < expectedSize && isAsciiSpace(buf[pos])) pos++;
     uint64_t layerCount = 0;
     if (!parsePositiveInt(pos, 16384ULL, layerCount) || layerCount < 1 || layerCount > 16384ULL) return false;
-    if (pos >= buf.size() || !isAsciiSpace(buf[pos])) return false;
+    if (pos >= expectedSize || !isAsciiSpace(buf[pos])) return false;
 
-    while (pos < buf.size() && isAsciiSpace(buf[pos])) pos++;
+    while (pos < expectedSize && isAsciiSpace(buf[pos])) pos++;
     uint64_t blobCount = 0;
     if (!parsePositiveInt(pos, 65536ULL, blobCount) || blobCount < 1 || blobCount > 65536ULL) return false;
-    if (pos < buf.size() && !isAsciiSpace(buf[pos])) return false;
+    if (pos < expectedSize && !isAsciiSpace(buf[pos])) return false;
 
+    outText = std::move(buf);
     return true;
+}
+
+static int loadValidatedNcnnTextParam(ncnn::Net* net, const char* path) {
+    std::unique_ptr<char[]> paramText;
+    if (!readAndValidateNcnnTextParamFile(path, paramText)) return -1;
+    return net->load_param_mem(paramText.get());
+}
+
+static int loadValidatedNcnnModelBin(ncnn::Net* net, const char* path) {
+    if (path == nullptr || path[0] == '\0') return -1;
+    const int openFlags = isProcSelfFdPath(path) ? (O_RDONLY | O_CLOEXEC) : (O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    ScopedFd fd(::open(path, openFlags));
+    if (fd.fd < 0) return -1;
+
+    struct stat st{};
+    if (::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+
+    constexpr uint64_t kMaxModelBytes = 512ULL * 1024ULL * 1024ULL;
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxModelBytes) return -1;
+
+    FILE* fp = ::fdopen(fd.fd, "rb");
+    if (fp == nullptr) return -1;
+    fd.release();
+    ScopedFile scopedFp(fp);
+    return net->load_model(scopedFp.fp);
 }
 
 // 載 .param/.bin 進 net；load_param 失敗即立刻清理返回，絕不呼叫 load_model。失敗 delete 並回 0。
@@ -174,13 +218,7 @@ static jlong loadNet(JNIEnv* env, ncnn::Net* net, jstring paramPath, jstring bin
         delete net;
         return 0;
     }
-    if (!isValidNcnnTextParamFile(pp)) {
-        env->ReleaseStringUTFChars(paramPath, pp);
-        LOGW("ncnn load fail param=invalid_header (model skipped)");
-        delete net;
-        return 0;
-    }
-    const int r1 = net->load_param(pp);
+    const int r1 = loadValidatedNcnnTextParam(net, pp);
     env->ReleaseStringUTFChars(paramPath, pp);
     if (r1 != 0) {
         LOGW("ncnn load fail param=%d (model skipped)", r1);
@@ -192,7 +230,7 @@ static jlong loadNet(JNIEnv* env, ncnn::Net* net, jstring paramPath, jstring bin
         delete net;
         return 0;
     }
-    const int r2 = net->load_model(bp);
+    const int r2 = loadValidatedNcnnModelBin(net, bp);
     env->ReleaseStringUTFChars(binPath, bp);
     if (r2 != 0) {
         LOGW("ncnn load fail param=%d model=%d", r1, r2);
@@ -246,8 +284,12 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_initThreadPoolNative(JNIEnv*, jobject) 
     int rc = relu->create_pipeline(opt);
     if (rc == 0) {
         ncnn::Mat m(8, 8, 4);   // fp32、4 channel：走一般 fp32 路徑的 channel 迴圈
-        m.fill(-1.f);
-        rc = relu->forward_inplace(m, opt);
+        if (m.empty()) {
+            rc = -100;
+        } else {
+            m.fill(-1.f);
+            rc = relu->forward_inplace(m, opt);
+        }
         relu->destroy_pipeline(opt);
     }
     delete relu;
@@ -309,7 +351,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_detectDbnetNative(
     ForwardPools pools;
 
     ncnn::Mat inMat(inW, inH, 3);   // 矩形（resize_aspect pad256）：繞開正方形 832-992 crash 帶
-    if (inMat.empty()) return -100;
+    if (inMat.empty() || inMat.cstep < area) return -100;
     for (int c = 0; c < 3; c++) {
         env->GetFloatArrayRegion(chw, (jsize) (c * area), (jsize) area, inMat.channel(c));
         if (env->ExceptionCheck()) return -100;
@@ -382,7 +424,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_inpaintAotNative(
     ForwardPools pools;
     ncnn::Mat imgMat(s, s, 3);
     ncnn::Mat maskMat(s, s, 1);
-    if (imgMat.empty() || maskMat.empty()) return -100;
+    if (imgMat.empty() || maskMat.empty() || imgMat.cstep < area || maskMat.cstep < area) return -100;
     // Copy directly to the native tensors: GetFloatArrayElements may allocate another full copy.
     for (int c = 0; c < 3; c++) {
         env->GetFloatArrayRegion(img, (jsize) (c * area), (jsize) area, imgMat.channel(c));
@@ -429,7 +471,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_extractNative(
     ForwardPools pools;
 
     ncnn::Mat inMat(inW, inH, inC);
-    if (inMat.empty()) return -100;
+    if (inMat.empty() || inMat.cstep < area) return -100;
     for (int c = 0; c < inC; c++) {
         env->GetFloatArrayRegion(chw, (jsize) ((size_t) c * area), (jsize) area, inMat.channel(c));
         if (env->ExceptionCheck()) return -100;
@@ -440,6 +482,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_extractNative(
     if (ex.input("in0", inMat) != 0) return -3;
     for (int i = 0; i < n; i++) {
         jstring jname = (jstring) env->GetObjectArrayElement(outNames, i);
+        if (env->ExceptionCheck()) return -100;
         if (!jname) return -2;
         const char* name = env->GetStringUTFChars(jname, nullptr);
         if (!name) {
@@ -462,6 +505,11 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_extractNative(
             return -4;
         }
         jfloatArray arr = (jfloatArray) env->GetObjectArrayElement(outs, i);
+        if (env->ExceptionCheck()) {
+            env->ReleaseStringUTFChars(jname, name);
+            env->DeleteLocalRef(jname);
+            return -100;
+        }
         const uint64_t plane64 = static_cast<uint64_t>(m.w) * static_cast<uint64_t>(m.h);
         size_t need = 0;
         if (plane64 > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(m.c) ||
@@ -595,7 +643,7 @@ static jint ocrCtcImpl(
 
     ncnn::Mat inMat(w, h, 3);
     ncnn::Mat peMat(D_MODEL, t);                       // 2-D：w=320、h=T（c=1 無 cstep 問題、可整塊搬）
-    if (inMat.empty() || peMat.empty()) return -100;
+    if (inMat.empty() || peMat.empty() || inMat.cstep < area || peMat.total() < peNeed) return -100;
     // Copy only the required slice directly into native tensors without pinning/copying the whole 2.5 MiB PE table.
     for (int c = 0; c < 3; c++) {
         env->GetFloatArrayRegion(chw, (jsize) (c * area), (jsize) area, inMat.channel(c));
@@ -610,7 +658,7 @@ static jint ocrCtcImpl(
     if (ex.input("in0", inMat) != 0 || ex.input("in1", peMat) != 0 || ex.extract("out0", out) != 0) return -3;
     // out0 應為 2-D [T,D]（pnnx 去掉 batch）；容忍 c=1 的 3-D。elemsize 必須是 4（fp32）、elempack==1。
     const int vocabLimit = (maxVocab < MAX_D) ? maxVocab : MAX_D;
-    if (out.empty() || !((out.dims == 2) || (out.dims == 3 && out.c == 1)) || out.h != t ||
+    if (out.empty() || !((out.dims == 2) || (out.dims == 3 && out.c == 1)) || out.d != 1 || out.h != t ||
         out.w <= 0 || out.w > vocabLimit || out.elemsize != 4 || out.elempack != 1) {
         LOGW("ocr out0 shape mismatch: dims=%d w=%d h=%d c=%d elemsize=%zu pack=%d expect h=%d w<=%d fp32",
              out.dims, out.w, out.h, out.c, out.elemsize, out.elempack, t, vocabLimit);
@@ -704,7 +752,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_ocrPpocrTop4Native(
 
     ForwardPools pools;
     ncnn::Mat inMat(w, h, 3);
-    if (inMat.empty()) return -100;
+    if (inMat.empty() || inMat.cstep < area) return -100;
     for (int c = 0; c < 3; c++) {
         env->GetFloatArrayRegion(chw, static_cast<jsize>(c * area), static_cast<jsize>(area), inMat.channel(c));
         if (env->ExceptionCheck()) return -100;
@@ -716,7 +764,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_ocrPpocrTop4Native(
     if (ex.input("in0", inMat) != 0 || ex.extract("out0", out) != 0) return -3;
 
     const int vocabLimit = (maxVocab < MAX_D) ? maxVocab : MAX_D;
-    if (out.empty() || !((out.dims == 2) || (out.dims == 3 && out.c == 1)) || out.h != t ||
+    if (out.empty() || !((out.dims == 2) || (out.dims == 3 && out.c == 1)) || out.d != 1 || out.h != t ||
         out.w < TOP_K || out.w > vocabLimit || out.elemsize != 4 || out.elempack != 1) {
         LOGW("ppocr out0 shape mismatch: dims=%d w=%d h=%d c=%d elemsize=%zu pack=%d expect h=%d w in [4,%d]",
              out.dims, out.w, out.h, out.c, out.elemsize, out.elempack, t, vocabLimit);
@@ -818,7 +866,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_detectRfdetr648Native(
 
     ForwardPools pools;
     ncnn::Mat inMat(SIDE, SIDE, 3);
-    if (inMat.empty()) return -100;
+    if (inMat.empty() || inMat.cstep < AREA) return -100;
     for (int c = 0; c < 3; c++) {
         env->GetFloatArrayRegion(chw, static_cast<jsize>(c * AREA), static_cast<jsize>(AREA), inMat.channel(c));
         if (env->ExceptionCheck()) return -100;
@@ -838,11 +886,17 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_detectRfdetr648Native(
 
     auto valid2d = [](const ncnn::Mat& m, int expectW, int expectH) -> bool {
         return !m.empty() && ((m.dims == 2) || (m.dims == 3 && m.c == 1)) &&
-               m.w == expectW && m.h == expectH && m.elemsize == 4 && m.elempack == 1;
+               m.d == 1 && m.w == expectW && m.h == expectH &&
+               m.elemsize == 4 && m.elempack == 1 &&
+               m.total() >= static_cast<size_t>(expectW) * static_cast<size_t>(expectH);
     };
-    const bool scoresOk = !mScores.empty() && mScores.elemsize == 4 && mScores.elempack == 1 &&
+    const bool scoresOk = !mScores.empty() && mScores.d == 1 &&
+                          mScores.elemsize == 4 && mScores.elempack == 1 &&
+                          mScores.total() >= static_cast<size_t>(TOKENS) &&
                           ((mScores.dims == 1 && mScores.w == TOKENS) ||
-                           (mScores.dims == 2 && mScores.w * mScores.h == TOKENS));
+                           (mScores.dims == 2 && mScores.w > 0 && mScores.h > 0 &&
+                            static_cast<uint64_t>(mScores.w) * static_cast<uint64_t>(mScores.h) ==
+                                static_cast<uint64_t>(TOKENS)));
     if (!valid2d(mMem, D_MODEL, TOKENS) || !valid2d(mPre, D_MODEL, TOKENS) || !scoresOk) {
         LOGW("rfdetr stage A shape mismatch: mem=(%d,%d,%d,%d) pre=(%d,%d,%d,%d) sc=(%d,%d,%d,%d)",
              mMem.dims, mMem.w, mMem.h, mMem.c, mPre.dims, mPre.w, mPre.h, mPre.c,
@@ -862,7 +916,9 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_detectRfdetr648Native(
 
     ncnn::Mat selPre(D_MODEL, QUERIES);
     ncnn::Mat selProp(BOX_DIM, QUERIES);
-    if (selPre.empty() || selProp.empty()) return -100;
+    if (selPre.empty() || selProp.empty() ||
+        selPre.total() < static_cast<size_t>(D_MODEL) * static_cast<size_t>(QUERIES) ||
+        selProp.total() < static_cast<size_t>(BOX_DIM) * static_cast<size_t>(QUERIES)) return -100;
     for (int q = 0; q < QUERIES; q++) {
         const int idx = order[q];
         std::memcpy(selPre.row(q), mPre.row(idx), static_cast<size_t>(D_MODEL) * sizeof(float));
@@ -987,7 +1043,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_ocrCtcTopKDiagnosticNative(
         ForwardPools pools;
         ncnn::Mat inMat(w, h, 3);
         ncnn::Mat peMat(PE_WIDTH, t);
-        if (inMat.empty() || peMat.empty()) {
+        if (inMat.empty() || peMat.empty() || inMat.cstep < static_cast<size_t>(area64) || peMat.total() < pe64) {
             return ocrTopKDiagnosticException(env, "java/lang/OutOfMemoryError", "OCR diagnostic tensor allocation failed");
         }
         const size_t area = static_cast<size_t>(area64);
@@ -1002,7 +1058,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_ocrCtcTopKDiagnosticNative(
         ncnn::Extractor ex = net->create_extractor();
         pools.configure(ex);
         if (ex.input("in0", inMat) != 0 || ex.input("in1", peMat) != 0 || ex.extract("out0", out) != 0) return -3;
-        if (out.empty() || !((out.dims == 2) || (out.dims == 3 && out.c == 1)) ||
+        if (out.empty() || !((out.dims == 2) || (out.dims == 3 && out.c == 1)) || out.d != 1 ||
             out.h != t || out.w < K || out.w > MAX_D || out.elemsize != 4 || out.elempack != 1) return -4;
         const int D = out.w;
         const uint64_t logits64 = static_cast<uint64_t>(t) * static_cast<uint64_t>(D);
@@ -1230,13 +1286,13 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_createNetLoadDiagnosticNative(
     }
     if (disableWinograd) net->opt.use_winograd_convolution = false;
     loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER + 2 * LOAD_DIAG_SAMPLE, 3, net.get());
-    const int paramResult = isValidNcnnTextParamFile(param.get()) ? net->load_param(param.get()) : -1;
+    const int paramResult = loadValidatedNcnnTextParam(net.get(), param.get());
     loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER + 3 * LOAD_DIAG_SAMPLE, 4, net.get());
     // Never call load_model after a load_param failure; match the production loader.
     int modelResult = std::numeric_limits<jint>::min();
     size_t sampleCount = 4;
     if (paramResult == 0) {
-        modelResult = net->load_model(bin.get());
+        modelResult = loadValidatedNcnnModelBin(net.get(), bin.get());
         loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER + sampleCount * LOAD_DIAG_SAMPLE, 5, net.get());
         sampleCount++;
     }

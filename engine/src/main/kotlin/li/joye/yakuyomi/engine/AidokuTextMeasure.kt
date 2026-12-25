@@ -137,7 +137,9 @@ internal object AidokuDisplayText {
         if (!needsWork) return text
 
         var result = if (text.indexOf('<') >= 0) BR_REGEX.replace(text, " ") else text
-        val hangul = result.any { it.code in 0xAC00..0xD7A3 }
+        val hangul = result.any {
+            it.code in 0xAC00..0xD7A3 || it.code in 0x1100..0x11FF || it.code in 0x3130..0x318F
+        }
         val sb = StringBuilder(result.length)
         var i = 0
         while (i < result.length) {
@@ -358,7 +360,7 @@ internal class AidokuMeasuredText(
                 var start = 0
                 if (
                     fill && current.isNotEmpty() &&
-                    (word.width > limit(lines.size) || current.count { it != ' ' } < 2)
+                    (word.width > limit(lines.size) || textClusters(current).count { it != " " } < 2)
                 ) {
                     var end = 0
                     while (end < word.characters.size && width + spaceWidth + word.offsets[end + 1] <= limit(lines.size)) {

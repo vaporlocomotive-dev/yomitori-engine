@@ -23,6 +23,8 @@ env 覆蓋：
 """
 import hashlib
 import os
+import tempfile
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # parity/
@@ -87,6 +89,23 @@ def sha256_of(path, chunk=1 << 20):
     return h.hexdigest()
 
 
+MAX_FETCH_BYTES = 2 * 1024 * 1024 * 1024
+FETCH_TIMEOUT_SECONDS = 60
+
+
+def _validate_https_url(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        raise SystemExit(f"拒絕不安全的下載 URL（只允許無憑證 HTTPS）：{url}")
+    return parsed
+
+
+class _ValidatedHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp_resp, code, msg, headers, newurl):
+        _validate_https_url(newurl)
+        return super().redirect_request(req, fp_resp, code, msg, headers, newurl)
+
+
 def fetch(url, dst, sha256=None, label=None):
     """確保 dst 在手：缺檔（或 hash 不符）就下載，給了 sha256 就一律驗過才回。
 
@@ -94,13 +113,14 @@ def fetch(url, dst, sha256=None, label=None):
       已存在 + hash 對    → 直接回（不重下）
       已存在 + hash 不符  → 當成壞檔/錯檔，重下一次；仍不符 → SystemExit（絕不硬用）
       已存在 + 沒給 hash  → 直接回（無從驗證，會印警告）
-    下載走 <dst>.part 再 os.replace ⇒ 中斷/失敗不會留半截檔冒充成品（下次重跑會重下）。
+    下載走唯一暫存檔，先驗完 sha256 再 os.replace ⇒ 中斷/失敗不會留半截檔或未驗證檔案冒充成品。
 
     ⚠️ sha256 一律照抄上游 _MODEL_MAPPING 宣告的值，別自己算一個填進去 ——
     自己算的只能證明「檔案沒在下載途中壞掉」，證明不了「這是上游那顆」。
     """
+    _validate_https_url(url)
     name = label or os.path.basename(dst)
-    if os.path.exists(dst):
+    if os.path.exists(dst) and not os.path.islink(dst):
         if sha256 is None:
             print(f"{name} ✓ {dst}（{os.path.getsize(dst):,} B；未給 hash ⇒ 沒驗）")
             return dst
@@ -110,41 +130,59 @@ def fetch(url, dst, sha256=None, label=None):
             return dst
         print(f"⚠️ {name} sha256 不符（{got[:16]}… != {sha256[:16]}…）→ 重新下載")
 
-    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
-    tmp = dst + ".part"
+    parent = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(parent, exist_ok=True)
+    tmp = None
     print(f"下載 {url}\n  → {dst}")
     try:
-        with urllib.request.urlopen(url) as r, open(tmp, "wb") as fp:
-            total = int(r.headers.get("Content-Length") or 0)
-            step = max(total // 10, 1 << 25) if total else (1 << 25)   # 每 ~10% 或 32MiB 印一行
-            done = mark = 0
-            while True:
-                block = r.read(1 << 20)
-                if not block:
-                    break
-                fp.write(block)
-                done += len(block)
-                if done >= mark:
-                    pct = f"（{100.0 * done / total:.0f}%）" if total else ""
-                    print(f"  … {done:,} B{pct}", flush=True)
-                    mark += step
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=parent,
+            prefix=f".{os.path.basename(dst)}.",
+            suffix=".part",
+            delete=False,
+        ) as fp:
+            tmp = fp.name
+            hasher = hashlib.sha256()
+            opener = urllib.request.build_opener(_ValidatedHttpsRedirectHandler())
+            with opener.open(url, timeout=FETCH_TIMEOUT_SECONDS) as r:
+                _validate_https_url(r.geturl())
+                total = int(r.headers.get("Content-Length") or 0)
+                if total > MAX_FETCH_BYTES:
+                    raise SystemExit(f"{name} 宣告大小超過上限：{total:,} B")
+                step = max(total // 10, 1 << 25) if total else (1 << 25)   # 每 ~10% 或 32MiB 印一行
+                done = mark = 0
+                while True:
+                    block = r.read(1 << 20)
+                    if not block:
+                        break
+                    done += len(block)
+                    if done > MAX_FETCH_BYTES:
+                        raise SystemExit(f"{name} 下載大小超過上限：{done:,} B")
+                    fp.write(block)
+                    hasher.update(block)
+                    if done >= mark:
+                        pct = f"（{100.0 * done / total:.0f}%）" if total else ""
+                        print(f"  … {done:,} B{pct}", flush=True)
+                        mark += step
         # 連線中途斷掉時 read() 是回 b'' 收工、**不會丟例外** ⇒ 不比對長度的話，
         # 半截檔會就這樣 os.replace 成「成品」（實測會）。在 replace 前擋掉，
-        # 快取夾就永遠不會出現半截檔（有 sha 也只是下一輪才發現，不如現在就別放進去）。
+        # 快取夾就永遠不會出現半截檔。
         if total and done != total:
             raise SystemExit(f"{name} 下載不完整：{done:,}/{total:,} B —— 連線中斷？重跑即重下")
+        got = hasher.hexdigest()
+        if sha256 is not None and got != sha256:
+            raise SystemExit(f"{name} 下載後 sha256 不符！\n  期望 {sha256}\n  實得 {got}\n  ({dst})")
         os.replace(tmp, dst)
+        tmp = None
     except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)     # 別留半截檔 —— 下次跑會被誤認成「已下載」
+        if tmp is not None and os.path.exists(tmp):
+            os.remove(tmp)     # 別留半截檔或未驗證檔案
         raise
 
     size = os.path.getsize(dst)
     if sha256 is None:
         print(f"{name} ✓ 下載完成（{size:,} B；未給 hash ⇒ 沒驗）")
         return dst
-    got = sha256_of(dst)
-    if got != sha256:
-        raise SystemExit(f"{name} 下載後 sha256 不符！\n  期望 {sha256}\n  實得 {got}\n  ({dst})")
     print(f"{name} ✓ 下載完成（{size:,} B、sha256 驗過）")
     return dst

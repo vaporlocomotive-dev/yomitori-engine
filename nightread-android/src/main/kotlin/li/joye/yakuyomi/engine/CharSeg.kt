@@ -467,6 +467,8 @@ object YoloSegPost {
     const val NC = 3
     const val NPROTO = 32
     const val ANCHORS = 21504       // 1024 輸入：(128² + 64² + 32²)
+    const val MAX_NMS_CANDIDATES = 1000
+    const val MAX_DETECTIONS = 100
     const val MW = 256
     private const val PAD = 114
     val OUT_NAMES: Array<String> = arrayOf("out0", "out1")
@@ -530,17 +532,24 @@ object YoloSegPost {
                 val v = o0[(4 + c) * n + i]
                 if (v > bestS) { bestS = v; best = c }
             }
-            if (best == CHAR_CLASS && bestS > CONF) cand.add(Det(o0[i], o0[n + i], o0[2 * n + i], o0[3 * n + i], bestS, i))
+            if (best == CHAR_CLASS && bestS.isFinite() && bestS > CONF) {
+                val cx = o0[i]; val cy = o0[n + i]; val bw = o0[2 * n + i]; val bh = o0[3 * n + i]
+                if (cx.isFinite() && cy.isFinite() && bw.isFinite() && bh.isFinite()) {
+                    cand.add(Det(cx, cy, bw, bh, bestS, i))
+                }
+            }
         }
         if (cand.isEmpty()) return emptyList()
-        val order = cand.indices.sortedWith(compareByDescending<Int> { cand[it].score }.thenBy { it })
+        val sorted = cand.indices.sortedWith(compareByDescending<Int> { cand[it].score }.thenBy { it })
+        val order = if (sorted.size > MAX_NMS_CANDIDATES) sorted.subList(0, MAX_NMS_CANDIDATES) else sorted
         val alive = BooleanArray(cand.size) { true }
-        val keep = ArrayList<Det>()
+        val keep = ArrayList<Det>(min(order.size, MAX_DETECTIONS))
         for (oi in order.indices) {
             val i = order[oi]
             if (!alive[i]) continue
             val a = cand[i]
             keep.add(a)
+            if (keep.size >= MAX_DETECTIONS) break
             val ax1 = a.cx - a.bw / 2; val ay1 = a.cy - a.bh / 2; val ax2 = ax1 + a.bw; val ay2 = ay1 + a.bh
             for (oj in oi + 1 until order.size) {
                 val j = order[oj]

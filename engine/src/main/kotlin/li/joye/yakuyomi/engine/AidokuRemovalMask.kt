@@ -15,7 +15,7 @@ import kotlin.math.round
 /**
  * Port of Aidoku V2 Stage S6 (`PipelineLineEnds.swift` + `PipelineMaskNet.swift` + `PipelineRemovalMask.swift`).
  *
- * - Refines each line's along-axis ends using `PipelineLineEndsForest.json` + `PipelineLineEnds.json`.
+ * - Refines each line's along-axis ends using `PipelineWeights.bin` (`lineEnds`) + `PipelineLineEnds.json`.
  * - Runs the 6-channel per-block glyph segmentation U-Net (`mask_unet_s6.ncnn.{param,bin}`) on ROI crops
  *   read directly from [AnalysisRgb.bitmap] (zero full-page RGBA allocation).
  * - Applies `threshold = 0.31f` inside the block `gate` and `spare` protection for kept lines inside
@@ -41,30 +41,6 @@ internal object AidokuRemovalMask {
     const val MASK_UNET_TARGET_THICKNESS = 64.0
     const val MASK_UNET_ALIGN = 8
     const val MASK_UNET_CHANNELS = 6
-
-    internal class StyleForest(
-        val base: Double,
-        val rate: Double,
-        val roots: IntArray,
-        val feature: IntArray,
-        val threshold: DoubleArray,
-        val left: IntArray,
-        val right: IntArray,
-        val value: DoubleArray,
-    ) {
-        fun logit(x: DoubleArray): Double {
-            var z = base
-            for (root in roots) {
-                var node = root
-                while (left[node] >= 0) {
-                    val xf = x[feature[node]].toFloat().toDouble()
-                    node = if (xf <= threshold[node]) left[node] else right[node]
-                }
-                z += rate * value[node]
-            }
-            return z
-        }
-    }
 
     internal class ClassifierTree(
         val f: IntArray,
@@ -94,19 +70,8 @@ internal object AidokuRemovalMask {
         }
     }
 
-    internal val sharedLineEndsForest: StyleForest? by lazy {
-        val json = AidokuResources.readJsonObject("PipelineLineEndsForest") ?: return@lazy null
-        StyleForest(
-            base = json.getDouble("base"),
-            rate = json.getDouble("rate"),
-            roots = json.getJSONArray("roots").toIntArray(),
-            feature = json.getJSONArray("feature").toIntArray(),
-            threshold = json.getJSONArray("threshold").toDoubleArray(),
-            left = json.getJSONArray("left").toIntArray(),
-            right = json.getJSONArray("right").toIntArray(),
-            value = json.getJSONArray("value").toDoubleArray(),
-        )
-    }
+    internal val sharedLineEndsForest: AidokuStyleForest?
+        get() = AidokuWeightFile.tables.lineEnds
 
     internal val sharedLineEndClassifier: LineEndClassifier? by lazy {
         val json = AidokuResources.readJsonObject("PipelineLineEnds") ?: return@lazy null
@@ -169,10 +134,10 @@ internal object AidokuRemovalMask {
 
     /**
      * Builds both the tight (undilated) glyph [Bitmap] for persistence/diagnostics and the single-pass
-     * dilated byte mask for direct Aidoku AOT inpainting:
+     * dilated byte mask for direct Aidoku AOT inpainting using a single full-page [ByteArray]:
      * - Runs MaskUNet once per block with `outputDilation = 0` and `pruneOutsideSeed = false`,
-     * - Copies `tightBytes` to `dilatedBytes` and dilates once by [outputDilation],
-     * - Runs [spare] AFTER dilation on `dilatedBytes` and also on `tightBytes`.
+     * - Computes [spare] exclusion boxes once and encodes `tightBitmap` while zeroing those boxes,
+     * - Dilates the same buffer in-place by [outputDilation] and clears the [spare] boxes on it.
      */
     fun buildTightAndDilatedMasks(
         input: AnalysisRgb,
@@ -187,13 +152,16 @@ internal object AidokuRemovalMask {
         val bitmap = input.bitmap
         val pageW = bitmap.width
         val pageH = bitmap.height
-        val tightBytes = ByteArray(pageW * pageH)
+        require(pageW > 0 && pageH > 0 && pageW.toLong() * pageH.toLong() <= AidokuImagePixelCap.MAX_PIXELS) {
+            "Mask dimensions exceed pixel budget: ${pageW}x$pageH"
+        }
+        val workBytes = ByteArray(pageW * pageH)
         val refinedErased = buildMaskBytes(
             bitmap = bitmap,
             erasedBlocks = erasedBlocks,
             keptBlocks = keptBlocks,
             layout = layout,
-            outMask = tightBytes,
+            outMask = workBytes,
             predictMaskNet = predictMaskNet,
             outputDilation = 0,
             threshold = threshold,
@@ -202,14 +170,18 @@ internal object AidokuRemovalMask {
             framePaddingDilation = outputDilation,
             checkActive = checkActive,
         )
-        val dilatedBytes = tightBytes.copyOf()
-        if (outputDilation > 0) {
-            dilateByteMask(dilatedBytes, pageW, pageH, outputDilation)
+        val spareBoxes = computeSpareBoxes(pageW, pageH, kept = keptBlocks, erased = refinedErased)
+        val outBmp = encodeMaskBitmap(workBytes, pageW, pageH, checkActive, spareBoxes = spareBoxes)
+        try {
+            if (outputDilation > 0) {
+                dilateByteMask(workBytes, pageW, pageH, outputDilation)
+            }
+            clearSpareBoxes(workBytes, pageW, spareBoxes)
+        } catch (err: Throwable) {
+            outBmp.recycle()
+            throw err
         }
-        spare(dilatedBytes, pageW, pageH, kept = keptBlocks, erased = refinedErased)
-        spare(tightBytes, pageW, pageH, kept = keptBlocks, erased = refinedErased)
-        val outBmp = encodeMaskBitmap(tightBytes, pageW, pageH, checkActive)
-        return MaskPair(tightBitmap = outBmp, dilatedBytes = dilatedBytes, refinedErased = refinedErased)
+        return MaskPair(tightBitmap = outBmp, dilatedBytes = workBytes, refinedErased = refinedErased)
     }
 
     private fun encodeMaskBitmap(
@@ -217,6 +189,7 @@ internal object AidokuRemovalMask {
         pageW: Int,
         pageH: Int,
         checkActive: () -> Unit = {},
+        spareBoxes: List<IntArray> = emptyList(),
     ): Bitmap {
         val outBmp = Bitmap.createBitmap(pageW, pageH, Bitmap.Config.ARGB_8888)
         var transferred = false
@@ -226,10 +199,26 @@ internal object AidokuRemovalMask {
             for (y0 in 0 until pageH step chunkRows) {
                 checkActive()
                 val rows = min(chunkRows, pageH - y0)
+                val y1 = y0 + rows
                 val base = y0 * pageW
                 val count = rows * pageW
                 for (i in 0 until count) {
                     rowPixels[i] = if (maskBytes[base + i].toInt() != 0) Color.WHITE else Color.BLACK
+                }
+                if (spareBoxes.isNotEmpty()) {
+                    for (box in spareBoxes) {
+                        val by0 = max(y0, box[1])
+                        val by1 = min(y1, box[3])
+                        if (by0 >= by1) continue
+                        val bx0 = box[0]
+                        val bx1 = box[2]
+                        for (y in by0 until by1) {
+                            val localRow = (y - y0) * pageW
+                            for (x in bx0 until bx1) {
+                                rowPixels[localRow + x] = Color.BLACK
+                            }
+                        }
+                    }
                 }
                 outBmp.setPixels(rowPixels, 0, pageW, 0, y0, pageW, rows)
             }
@@ -254,6 +243,9 @@ internal object AidokuRemovalMask {
         val bitmap = input.bitmap
         val pageW = bitmap.width
         val pageH = bitmap.height
+        require(pageW > 0 && pageH > 0 && pageW.toLong() * pageH.toLong() <= AidokuImagePixelCap.MAX_PIXELS) {
+            "Mask dimensions exceed pixel budget: ${pageW}x$pageH"
+        }
         val maskBytes = ByteArray(pageW * pageH)
         val refinedErased = buildMaskBytes(
             bitmap = bitmap,
@@ -365,16 +357,16 @@ internal object AidokuRemovalMask {
         return refinedTargets
     }
 
-    internal fun spare(
-        mask: ByteArray,
+    internal fun computeSpareBoxes(
         width: Int,
         height: Int,
         kept: List<AidokuBlock>,
         erased: List<AidokuBlock>,
-    ) {
-        if (mask.size != width * height || kept.isEmpty() || erased.isEmpty()) return
+    ): List<IntArray> {
+        if (width <= 0 || height <= 0 || kept.isEmpty() || erased.isEmpty()) return emptyList()
         val page = AidokuRect(0.0, 0.0, width.toDouble(), height.toDouble())
         val erasedLines = erased.flatMap { it.erasableLines }.map { it.bounds }
+        val boxes = ArrayList<IntArray>()
         for (line in kept.flatMap { it.erasableLines }.map { it.bounds }) {
             val area = line.area
             if (area <= 0.0) continue
@@ -386,11 +378,35 @@ internal object AidokuRemovalMask {
             val y1 = min(height, box.maxY.toInt())
             val x0 = max(0, box.minX.toInt())
             val x1 = min(width, box.maxX.toInt())
+            if (x0 < x1 && y0 < y1) {
+                boxes.add(intArrayOf(x0, y0, x1, y1))
+            }
+        }
+        return boxes
+    }
+
+    private fun clearSpareBoxes(mask: ByteArray, width: Int, boxes: List<IntArray>) {
+        for (box in boxes) {
+            val x0 = box[0]
+            val y0 = box[1]
+            val x1 = box[2]
+            val y1 = box[3]
             for (y in y0 until y1) {
                 val row = y * width
                 for (x in x0 until x1) mask[row + x] = 0
             }
         }
+    }
+
+    internal fun spare(
+        mask: ByteArray,
+        width: Int,
+        height: Int,
+        kept: List<AidokuBlock>,
+        erased: List<AidokuBlock>,
+    ) {
+        if (mask.size != width * height || kept.isEmpty() || erased.isEmpty()) return
+        clearSpareBoxes(mask, width, computeSpareBoxes(width, height, kept, erased))
     }
 
     private fun segmentBlock(
@@ -723,7 +739,8 @@ internal object AidokuRemovalMask {
 
     internal fun dilateByteMask(mask: ByteArray, w: Int, h: Int, r: Int) {
         if (r <= 0 || w <= 0 || h <= 0) return
-        val horiz = ByteArray(w * h)
+        // Stream horizontal dilation in-place using a single-row buffer to avoid a full-page allocation.
+        val rowTmp = ByteArray(w)
         for (y in 0 until h) {
             val rowOff = y * w
             var last = -1 - r
@@ -733,15 +750,17 @@ internal object AidokuRemovalMask {
             for (x in 0 until w) {
                 val ahead = x + r
                 if (ahead < w && mask[rowOff + ahead].toInt() != 0) last = ahead
-                if (last >= x - r) horiz[rowOff + x] = 1
+                rowTmp[x] = if (last >= x - r) 1 else 0
             }
+            System.arraycopy(rowTmp, 0, mask, rowOff, w)
         }
+        // Vertical pass runs in-place because r >= 1 ensures ahead = y + r always reads untouched rows.
         val lastRow = IntArray(w) { -1 - r }
         val preLimit = min(h, r)
         for (y in 0 until preLimit) {
             val rowOff = y * w
             for (x in 0 until w) {
-                if (horiz[rowOff + x].toInt() != 0) lastRow[x] = y
+                if (mask[rowOff + x].toInt() != 0) lastRow[x] = y
             }
         }
         for (y in 0 until h) {
@@ -749,7 +768,7 @@ internal object AidokuRemovalMask {
             if (ahead < h) {
                 val aheadOff = ahead * w
                 for (x in 0 until w) {
-                    if (horiz[aheadOff + x].toInt() != 0) lastRow[x] = ahead
+                    if (mask[aheadOff + x].toInt() != 0) lastRow[x] = ahead
                 }
             }
             val thresholdY = y - r
@@ -1003,7 +1022,7 @@ internal object AidokuRemovalMask {
         pageW: Int,
         pageH: Int,
         regions: List<AidokuLayoutRegion>,
-        forest: StyleForest,
+        forest: AidokuStyleForest,
         classifier: LineEndClassifier?,
     ): AidokuLine {
         val offsets = predictLineEndOffsets(line, bitmap, pageW, pageH, regions, forest, classifier)
@@ -1037,7 +1056,7 @@ internal object AidokuRemovalMask {
         pageW: Int,
         pageH: Int,
         regions: List<AidokuLayoutRegion>,
-        forest: StyleForest,
+        forest: AidokuStyleForest,
         classifier: LineEndClassifier?,
     ): Pair<Double, Double>? {
         val b = line.bounds

@@ -121,9 +121,10 @@ internal object AidokuInterior {
 
     /** Median line thickness (upper-middle on even count, exact Swift match). */
     fun lineThickness(block: AidokuBlock): Double {
-        if (block.lines.isEmpty()) return 0.0
-        val thicknesses = DoubleArray(block.lines.size) { i ->
-            val b = block.lines[i].bounds
+        val lines = block.erasableLines
+        if (lines.isEmpty()) return 0.0
+        val thicknesses = DoubleArray(lines.size) { i ->
+            val b = lines[i].bounds
             if (block.vertical) b.width else b.height
         }
         thicknesses.sort()
@@ -872,7 +873,7 @@ internal object AidokuLearnedInterior {
     ): Item? {
         val block = blocks[index]
         val s = text[index] ?: return null
-        if (block.lines.isEmpty()) return null
+        if (block.erasableLines.isEmpty()) return null
         val line = AidokuInterior.lineThickness(block)
         val em = max(1.0, line * grid.sx)
         val cells = max(1, ceil(line * grid.sx).toInt())
@@ -891,7 +892,7 @@ internal object AidokuLearnedInterior {
             (s.x1 - s.x0) / em,
             (s.y1 - s.y0) / em,
             if (block.vertical) 1.0 else 0.0,
-            block.lines.size.toDouble(),
+            block.erasableLines.size.toDouble(),
             if (toned) 1.0 else 0.0,
             if (rf != null) 1.0 else 0.0,
             (pass?.path ?: Path.NONE).code.toDouble(),
@@ -980,7 +981,7 @@ internal object AidokuLearnedInterior {
     }
 
     internal fun ownBoxes(block: AidokuBlock, grid: Grid, pad: Int): List<AidokuInterior.Box> =
-        block.lines.mapNotNull { grid.cells(it.bounds) }.map {
+        block.erasableLines.mapNotNull { grid.cells(it.bounds) }.map {
             AidokuInterior.Box(it.x0 - pad, it.y0 - pad, it.x1 + pad, it.y1 + pad)
         }
 

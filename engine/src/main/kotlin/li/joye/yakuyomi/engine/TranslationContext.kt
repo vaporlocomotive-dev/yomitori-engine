@@ -37,8 +37,6 @@ data class TranslationContext(val semanticFingerprint: String) {
                     config.toLangName,
                     config.sendPageImage.toString(),
                     config.apiProtocol,
-                    config.thinking.toString(),
-                    config.temperature.toString(),
                     options.isEmpty().toString(),
                     options.wireJson(),
                 ),

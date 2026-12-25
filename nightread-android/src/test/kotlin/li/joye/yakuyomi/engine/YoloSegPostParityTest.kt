@@ -13,6 +13,47 @@ import javax.imageio.ImageIO
  */
 class YoloSegPostParityTest {
 
+    @Test fun limitsRetainedDetections() {
+        val n = YoloSegPost.ANCHORS
+        val output = FloatArray((4 + YoloSegPost.NC + YoloSegPost.NPROTO) * n)
+        for (i in 0 until 120) {
+            output[i] = (i * 4).toFloat()
+            output[n + i] = 10f
+            output[2 * n + i] = 1f
+            output[3 * n + i] = 1f
+            output[(4 + YoloSegPost.CHAR_CLASS) * n + i] = 0.5f + i * 0.003f
+        }
+        val kept = YoloSegPost.decode(output)
+        assertEquals(YoloSegPost.MAX_DETECTIONS, kept.size)
+        assertEquals(119, kept.first().index)
+        assertEquals(20, kept.last().index)
+    }
+
+    @Test fun capsNmsCandidatesToTopKAndSkipsNonFinite() {
+        val n = YoloSegPost.ANCHORS
+        val output = FloatArray((4 + YoloSegPost.NC + YoloSegPost.NPROTO) * n)
+        // Put 2,500 spatially distinct candidates above threshold; scores increase with index.
+        val count = YoloSegPost.MAX_NMS_CANDIDATES + 1500
+        for (i in 0 until count) {
+            output[i] = (i % 500 * 2).toFloat()
+            output[n + i] = (i / 500 * 2).toFloat()
+            output[2 * n + i] = 1f
+            output[3 * n + i] = 1f
+            output[(4 + YoloSegPost.CHAR_CLASS) * n + i] = 0.3f + (i.toFloat() / count) * 0.6f
+        }
+        // Inject one non-finite coordinate with a high score to ensure it is ignored.
+        output[count] = Float.NaN
+        output[n + count] = 10f
+        output[2 * n + count] = 1f
+        output[3 * n + count] = 1f
+        output[(4 + YoloSegPost.CHAR_CLASS) * n + count] = 0.99f
+
+        val kept = YoloSegPost.decode(output)
+        assertEquals(YoloSegPost.MAX_DETECTIONS, kept.size)
+        assertEquals(count - 1, kept.first().index)
+        assertTrue(kept.all { it.index != count })
+    }
+
     private fun res(name: String) = javaClass.classLoader!!.getResourceAsStream("charseg/$name")!!
 
     private fun halfToFloat(h: Int): Float {

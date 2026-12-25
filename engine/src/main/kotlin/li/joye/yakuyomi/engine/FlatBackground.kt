@@ -30,9 +30,11 @@ internal class FlatBackgroundEvidence(
     } else {
         IntArray(0)
     }
+    private var transparentSample = false
 
     fun observe(x: Int, y: Int, argb: Int, text: Boolean) {
         if (!usable) return
+        if (!text && (argb ushr 24) != 255) transparentSample = true
         val innerX = x >= collar && x < width - collar
         val innerY = y >= collar && y < height - collar
         val group = when {
@@ -93,7 +95,10 @@ internal class FlatBackgroundEvidence(
             val i = offset + x
             if ((text[i] and 0xFF) > 127) continue
             val argb = pixels[i]
-            if ((argb ushr 24) != 255) continue
+            if ((argb ushr 24) != 255) {
+                transparentSample = true
+                continue
+            }
             val r = (argb ushr 16) and 255
             val g = (argb ushr 8) and 255
             val b = argb and 255
@@ -106,7 +111,7 @@ internal class FlatBackgroundEvidence(
     }
 
     fun classify(): FlatBackground? {
-        if (!usable || all.count < MIN_SAMPLES) return null
+        if (!usable || transparentSample || all.count < MIN_SAMPLES) return null
         // Dense glyphs can cover most of an interior cell. Permit that only with substantial
         // absolute evidence in every cell; a few white holes cannot classify a near-solid mask.
         for (cell in cells) {
@@ -248,6 +253,7 @@ internal data class ContourMoatFlatBackground(
 
 internal const val CONTOUR_MOAT_INNER_RADIUS = 3
 internal const val CONTOUR_MOAT_OUTER_RADIUS = 7
+internal const val CONTOUR_MOAT_BORDER_PRESERVE_LUM = 140.0
 
 private const val CONTOUR_MOAT_MIN_UNMASKED_CORE = 32
 private const val CONTOUR_MOAT_MIN_CORE_SUPPORT = 0.10
@@ -511,6 +517,7 @@ internal fun classifyContourMoatFlatBackground(
     var nearCount = 0
     val qNear = IntArray(4)
     var hasChromaticOutlier = false
+    var hasDarkBorderOutlier = false
     var inlierSumR = 0L
     var inlierSumG = 0L
     var inlierSumB = 0L
@@ -542,6 +549,9 @@ internal fun classifyContourMoatFlatBackground(
                 chroma <= CONTOUR_MOAT_TIER2_DARK_BORDER_MAX_CHROMA
             if (chroma > CONTOUR_MOAT_TIER2_MAX_OUTLIER_CHROMA && !isDarkBorderTint) {
                 hasChromaticOutlier = true
+            }
+            if (0.299 * r + 0.587 * g + 0.114 * b < CONTOUR_MOAT_BORDER_PRESERVE_LUM) {
+                hasDarkBorderOutlier = true
             }
         }
     }
@@ -589,7 +599,7 @@ internal fun classifyContourMoatFlatBackground(
             val inlierMeanLum = 0.299 * inlierMeanR + 0.587 * inlierMeanG + 0.114 * inlierMeanB
             return ContourMoatFlatBackground(
                 FlatBackground(medArgb, inlierMaxStd.toFloat(), inlierMeanLum.toFloat()),
-                preserveDarkBorderAtOuterHalo = true,
+                preserveDarkBorderAtOuterHalo = hasDarkBorderOutlier,
             )
         }
     }

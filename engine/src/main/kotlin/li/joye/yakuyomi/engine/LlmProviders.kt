@@ -364,13 +364,29 @@ object LlmProviders {
      */
     fun maxTokensFieldOf(providerId: String?, model: String): String = ruleFor(providerId, model).maxTokensField
 
+    /** Protocol-aware endpoint URL (`"chat_completions"` or `"responses"`). */
+    fun endpointUrlOf(preset: LlmProvider, base: String, apiProtocol: String): String {
+        if (preset.baseEditable) return editableEndpoint(base, models = false, apiProtocol = apiProtocol)
+        if (!apiProtocol.equals("responses", ignoreCase = true)) return preset.chatUrl
+        val url = preset.chatUrl.trim().toHttpUrlOrNull() ?: return preset.chatUrl
+        val path = url.encodedPath.trimEnd('/')
+        return if (path.endsWith("/chat/completions")) {
+            url.newBuilder()
+                .encodedPath("${path.removeSuffix("/chat/completions")}/responses")
+                .build()
+                .toString()
+        } else {
+            preset.chatUrl
+        }
+    }
+
     /** 最終聊天端點（→ [TranslatorConfig.apiBase]）：baseEditable 用使用者 [base]、否則用預設 [LlmProvider.chatUrl]。 */
     fun chatUrlOf(p: LlmProvider, base: String): String =
-        if (p.baseEditable) editableEndpoint(base, models = false) else p.chatUrl
+        endpointUrlOf(p, base, "chat_completions")
 
     /** 最終列模型端點：baseEditable 用使用者 [base]、否則用預設 [LlmProvider.modelsUrl]。 */
     fun modelsUrlOf(p: LlmProvider, base: String): String =
-        if (p.baseEditable) editableEndpoint(base, models = true) else p.modelsUrl
+        if (p.baseEditable) editableEndpoint(base, models = true, apiProtocol = "chat_completions") else p.modelsUrl
 
     internal fun validateLlmEndpointUrl(
         rawUrl: String,
@@ -488,38 +504,55 @@ object LlmProviders {
 
     private val PRIVATE_HOST_SUFFIXES = listOf(".local", ".internal", ".lan", ".home.arpa", ".ts.net")
 
-    private fun editableEndpoint(base: String, models: Boolean): String {
+    private fun editableEndpoint(
+        base: String,
+        models: Boolean,
+        apiProtocol: String = "chat_completions",
+    ): String {
         val url = base.trim().toHttpUrlOrNull() ?: return ""
         require(url.username.isEmpty() && url.password.isEmpty()) {
             "LLM endpoint URL must not contain credentials"
         }
+        val isResponses = apiProtocol.equals("responses", ignoreCase = true)
+        val chatPath = "/chat/completions"
+        val responsesPath = "/responses"
+        val targetRoute = if (isResponses) "responses" else "chat/completions"
         val path = url.encodedPath.trimEnd('/')
         val builder = url.newBuilder().fragment(null)
 
         if (path.endsWith("/models")) {
             val list = builder.encodedPath(path).build()
-            return if (models) list.toString() else checkNotNull(list.resolve("chat/completions")).toString()
+            return if (models) list.toString() else checkNotNull(list.resolve(targetRoute)).toString()
         }
 
-        val chatPath = "/chat/completions"
         val prefix = when {
             path.endsWith("/v1") -> path
             path.endsWith(chatPath) -> path.removeSuffix(chatPath)
             // Keep explicit chat subroutes, but match whole path segments in gateway names.
             "$chatPath/" in path -> path.substringBefore("$chatPath/")
+            path.endsWith(responsesPath) -> path.removeSuffix(responsesPath)
             path.endsWith("/completions") -> path.removeSuffix("/completions")
             else -> path
         }.trimEnd('/')
         if (prefix != path) {
-            if (!models) return builder.encodedPath(path).build().toString()
-            // Options on a full chat URL belong to that operation alone.
+            if (!models) {
+                val rewrittenPath = when {
+                    path.endsWith(responsesPath) ->
+                        if (isResponses) path else "${path.removeSuffix(responsesPath)}$chatPath"
+                    path.endsWith(chatPath) ->
+                        if (isResponses) "${path.removeSuffix(chatPath)}$responsesPath" else path
+                    else -> path
+                }
+                return builder.encodedPath(rewrittenPath).build().toString()
+            }
+            // Options on a full chat/responses URL belong to that operation alone.
             builder.query(null)
             if (prefix.endsWith("/models")) return builder.encodedPath(prefix).build().toString()
             if (prefix.isNotEmpty()) return builder.encodedPath("$prefix/models").build().toString()
         }
 
         val apiRoot = if (prefix.endsWith("/v1")) prefix else "$prefix/v1"
-        val route = if (models) "models" else "chat/completions"
+        val route = if (models) "models" else targetRoute
         return builder.encodedPath("$apiRoot/$route").build().toString()
     }
 }

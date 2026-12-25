@@ -116,7 +116,7 @@ def load_TextDetection():
 def build_model():
     TextDetection = load_TextDetection()
     model = TextDetection()                       # pretrained=None → resnet34 不下載 ImageNet 權重
-    sd = torch.load(CKPT, map_location='cpu')
+    sd = torch.load(CKPT, map_location='cpu', weights_only=True)
     sd = sd['model'] if 'model' in sd else sd     # default.py:45 同款
     model.load_state_dict(sd)                     # strict：權重對不上就要炸，不要默默半載
     model.eval()                                  # ★ 必須：DBHead.forward 用 self.training 分支

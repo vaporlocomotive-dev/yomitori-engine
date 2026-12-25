@@ -9,7 +9,7 @@ import kotlin.math.min
  * series-wide glossary settled by cross-page vote (2 votes, or 2x vote weight when ruby reading
  * was printed on the page), with sub-name tie-breaking, user pin/hide overrides, and JSON persistence.
  */
-internal class AidokuGlossary(
+class AidokuGlossary(
     initialEntries: Map<String, Entry> = emptyMap(),
     initialPages: Int = 0,
 ) {
@@ -29,14 +29,35 @@ internal class AidokuGlossary(
         )
     }
 
+    /**
+     * Mutable term map. Concurrent callers must synchronize on this [AidokuGlossary] instance
+     * or use the `@Synchronized` helper methods below.
+     */
     val entries: MutableMap<String, Entry> = LinkedHashMap<String, Entry>().apply {
         initialEntries.forEach { (k, v) -> put(k, v.copyEntry()) }
     }
+
+    /** Total recorded pages. Concurrent callers must synchronize on this instance or call [currentPages]. */
     var pages: Int = initialPages
         private set
 
+    @Synchronized
+    fun isEmpty(): Boolean = entries.isEmpty()
+
+    @Synchronized
+    fun currentPages(): Int = pages
+
+    @Synchronized
+    fun snapshotEntries(): Pair<Int, Map<String, Entry>> {
+        val copied = LinkedHashMap<String, Entry>(entries.size)
+        for ((k, v) in entries) copied[k] = v.copyEntry()
+        return pages to copied
+    }
+
+    @Synchronized
     fun display(source: String): String = entries[source]?.display ?: source
 
+    @Synchronized
     fun settled(entry: Entry, source: String? = null): Pair<String, Int>? {
         if (entry.hidden) return null
         val pinned = entry.pinned
@@ -64,6 +85,7 @@ internal class AidokuGlossary(
     }
 
     /** Records one page's reply terms; `read == true` contributes 2 votes instead of 1. */
+    @Synchronized
     fun record(terms: List<AidokuTerm>) {
         pages += 1
         val counted = HashSet<Pair<String, String>>()
@@ -84,8 +106,11 @@ internal class AidokuGlossary(
             if (entry.display == null) entry.display = displayForm(term.source, source)
         }
         if (entries.size > MAXIMUM_ENTRIES) {
-            fun kept(entry: Entry): Int =
-                if (entry.votes.values.any { it >= 2 } || entry.pinned != null || entry.hidden) 1 else 0
+            fun kept(entry: Entry): Int = when {
+                entry.pinned != null || entry.hidden -> 2
+                entry.votes.values.any { it >= 2 } -> 1
+                else -> 0
+            }
             val order = entries.entries.sortedWith(compareBy({ kept(it.value) }, { it.value.lastPage }))
             val dropCount = entries.size - MAXIMUM_ENTRIES
             for (i in 0 until min(dropCount, order.size)) {
@@ -94,6 +119,7 @@ internal class AidokuGlossary(
         }
     }
 
+    @Synchronized
     fun pin(sourceRaw: String, targetRaw: String?) {
         val source = normalized(sourceRaw)
         if (source.isEmpty()) return
@@ -107,6 +133,7 @@ internal class AidokuGlossary(
         }
     }
 
+    @Synchronized
     fun hide(sourceRaw: String, hidden: Boolean) {
         val source = normalized(sourceRaw)
         val entry = entries[source] ?: return
@@ -118,6 +145,7 @@ internal class AidokuGlossary(
     }
 
     /** Returns up to [MAXIMUM_PER_PAGE] settled terms found in [sources], skipping subsumed sub-names. */
+    @Synchronized
     fun page(sources: List<String>): List<AidokuTerm> {
         val text = sources.joinToString("\n") { normalized(it) }
         val found = entries.entries.mapNotNull { (source, entry) ->
@@ -139,6 +167,7 @@ internal class AidokuGlossary(
         ).take(MAXIMUM_PER_PAGE).map { it.first }
     }
 
+    @Synchronized
     fun toJson(): String {
         val root = JSONObject()
         root.put("pages", pages)

@@ -19,11 +19,14 @@ import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -247,7 +250,14 @@ object ModelDownloader {
 
     private suspend fun matches(file: File, model: RemoteModel, hash: (File, () -> Unit) -> String): Boolean {
         val context = currentCoroutineContext()
-        return file.isFile && file.length() == model.size && hash(file) { context.ensureActive() } == model.sha256
+        val path = file.toPath()
+        val attrs = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        } catch (_: IOException) {
+            return false
+        }
+        return attrs.isRegularFile && !attrs.isSymbolicLink && attrs.size() == model.size &&
+            hash(file) { context.ensureActive() } == model.sha256
     }
 
     private suspend fun ensureFile(
@@ -436,7 +446,6 @@ object ModelDownloader {
                 try {
                     execute(downloadClient, reqBuilder.build()) { resp ->
                         val expectedOffset: Long
-                        val append: Boolean
                         when {
                             requestingRange && resp.code == 206 -> {
                                 parseValidPartialContentRange(
@@ -451,7 +460,6 @@ object ModelDownloader {
                                     "Partial model size mismatch"
                                 }
                                 expectedOffset = acc
-                                append = true
                             }
                             resp.code == 200 -> {
                                 val contentLength = resp.body.contentLength()
@@ -460,7 +468,6 @@ object ModelDownloader {
                                 lastReport = 0L
                                 digest.reset()
                                 expectedOffset = 0L
-                                append = false
                             }
                             requestingRange && resp.code == 416 -> {
                                 acc = 0L
@@ -474,13 +481,16 @@ object ModelDownloader {
                         forceRestart = false
                         val buf = ByteArray(1 shl 16)
                         resp.body.byteStream().use { input ->
-                            FileOutputStream(tmp, append).use { output ->
+                            openStagingChannelNoFollow(tmp, expectedOffset).use { channel ->
                                 while (true) {
                                     context.ensureActive()
                                     val read = input.read(buf)
                                     if (read < 0) break
                                     require(acc + read <= total) { "Model exceeds declared size" }
-                                    output.write(buf, 0, read)
+                                    val byteBuffer = ByteBuffer.wrap(buf, 0, read)
+                                    while (byteBuffer.hasRemaining()) {
+                                        channel.write(byteBuffer)
+                                    }
                                     digest.update(buf, 0, read)
                                     acc += read
                                     if (acc - lastReport >= (1 shl 20)) { // 每 ~1MB 回報
@@ -522,12 +532,41 @@ object ModelDownloader {
             onProgress(ModelProgress.Verifying(m.role, m.name))
             val got = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
             require(got == m.sha256) { "sha256 mismatch" }
+            val stagedAttrs = Files.readAttributes(tmp.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            require(stagedAttrs.isRegularFile && !stagedAttrs.isSymbolicLink && stagedAttrs.size() == total) {
+                "Model size mismatch"
+            }
+            require(sha256(tmp) { context.ensureActive() } == m.sha256) { "sha256 mismatch" }
             context.ensureActive()
             // Validate before publication; failed transfers must leave the previous model intact.
             ModelFileAccess.withStableNames { atomicMove(tmp, dest) }
             onFilePublished(m)
         } finally {
             tmp.delete()
+        }
+    }
+
+    private fun openStagingChannelNoFollow(tmp: File, expectedOffset: Long): FileChannel {
+        val path = tmp.toPath()
+        val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        require(attrs.isRegularFile && !attrs.isSymbolicLink) { "Staging model file is not a regular file" }
+        val channel = FileChannel.open(path, StandardOpenOption.WRITE, NOFOLLOW_LINKS)
+        try {
+            val currentSize = channel.size()
+            if (expectedOffset > 0L) {
+                require(currentSize >= expectedOffset) { "Staging model file truncated unexpectedly" }
+                if (currentSize != expectedOffset) {
+                    channel.truncate(expectedOffset)
+                }
+                channel.position(expectedOffset)
+            } else {
+                channel.truncate(0L)
+                channel.position(0L)
+            }
+            return channel
+        } catch (t: Throwable) {
+            channel.close()
+            throw t
         }
     }
 
@@ -616,8 +655,10 @@ object ModelDownloader {
     fun sha256(file: File): String = sha256(file) {}
 
     internal fun sha256(file: File, checkActive: () -> Unit): String {
+        val path = file.toPath()
+        require(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "Invalid model file" }
         val md = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
+        Files.newInputStream(path, StandardOpenOption.READ, NOFOLLOW_LINKS).use { input ->
             val buf = ByteArray(1 shl 16)
             while (true) {
                 checkActive()

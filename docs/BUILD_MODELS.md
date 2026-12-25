@@ -28,7 +28,7 @@ Read this before you compare any hashes, because the obvious check is wrong for 
 
 The check that matters is behavioural, and the script runs it once you give it the released weights to compare against: on a real page, `out0` is bit-identical at both s=512 and s=768 (`np.array_equal` true, max|d| = 0.0).
 
-**Bit-identity is bound to the pinned versions.** The DBNet result above holds for torch 2.1.1 + pnnx 1.0.20260526 on x86 Linux. On other versions they will most likely degrade to numerical equivalence — **that is expected, not a failure**. Judge those rebuilds by the same tolerances listed per model below.
+**Bit-identity is bound to the historical pinned versions.** The DBNet result above holds for torch 2.1.1 + pnnx 20260526 on x86 Linux (documented under [Python environment](#python-environment) below). On newer versions — including the security-patched defaults in `parity/requirements.txt` — rebuilds will most likely degrade to numerical equivalence — **that is expected, not a failure**. Judge those rebuilds by the same tolerances listed per model below.
 
 ## Prerequisites
 
@@ -38,20 +38,30 @@ The check that matters is behavioural, and the script runs it once you give it t
 pip install -r parity/requirements.txt
 ```
 
-The model-build section of that file is **pinned on purpose** — bit-for-bit reproduction depends on this exact set:
+`parity/requirements.txt` (Python >= 3.11) pins current **security-patched** model-build releases for routine conversions and parity checks (yielding numerically equivalent models):
 
-| Package | Version | Used by |
-|---|---|---|
-| torch | 2.1.1 | all three export paths |
-| torchvision | 0.16.1 | DBNet — ResNet34 backbone |
-| onnx | 1.17.0 | OCR — the retired int8 path only (`quantize_ocr_int8.py`) |
-| onnxruntime | 1.23.0 | OCR — runs the fp32 ONNX reference the NCNN export is verified against (and the retired int8 path) |
-| pnnx | 1.0.20260526 | torch → ncnn |
-| ncnn | 1.0.20260526 | verification: load the exported model and compare forward |
+| Package | Default (`parity/requirements.txt`) | Legacy bit-for-bit repro | Used by |
+|---|---|---|---|
+| torch | 2.16.0 | 2.1.1 | all three export paths |
+| torchvision | 0.29.2 | 0.16.1 | DBNet — ResNet34 backbone |
+| onnx | 1.24.0 | 1.17.0 | OCR (`quantize_ocr_int8.py`) and night-read `cseg` (`export_cseg_ncnn.py`) |
+| onnxruntime | 1.32.0 | 1.23.0 | OCR — runs the fp32 ONNX reference the NCNN export is verified against (and the retired int8 path) |
+| pnnx | 20261020 | 20260526 | torch → ncnn |
+| ncnn | 1.0.20261020 | 1.0.20260526 | verification: load the exported model and compare forward |
+| pillow | >=13.0.0 | unpinned (<13 on Python 3.10) | parity overlays, typesetting, and export test image loading (security floor fixes `GHSA-78g4-xqwv-q3g8`, `CVE-2026-112891`, `CVE-2026-114501`, etc.) |
 
-Verified on Python 3.10.12 / numpy 1.26.4 / opencv 4.11, x86 Linux (WSL2).
+> **Aidoku V2 5-model export (`parity/export_aidoku_v2_ncnn.py`):**
+> Converting the Aidoku V2 models additionally uses desktop-only optional dependencies (`coremltools`, `huggingface-hub`, `onnx2torch`, `safetensors`; plus `rfdetr` for `--only rfdetr`), documented under `# ── Optional ──` in `parity/requirements.txt` so routine parity installs stay cross-platform and minimal.
 
-**pnnx is a pip package, not a binary you have to build.** `pip install pnnx` gives you both the Python module (`import pnnx`, used by the AOT script) and a console script at `~/.local/bin/pnnx` (invoked as a subprocess by the DBNet and OCR scripts). Override the binary path with `YAKU_PNNX` if yours lands elsewhere.
+> **Bit-for-bit SHA-256 reproduction (historical `models-v2` / `models-v3`) — security warning:**
+> Historical bit-for-bit reproduction was verified on Python 3.10.12 / numpy 1.26.4 (`numpy<2`) / opencv 4.11 (`opencv-python<5`), x86 Linux (WSL2). Because that legacy pin set carries known unpatched Critical/High advisories (`torch==2.1.1`: `CVE-2025-32434`, `CVE-2026-24747`; `onnx==1.17.0`: `CVE-2026-49114`, `CVE-2026-27489`, `CVE-2026-28500`, `CVE-2026-34445`; `ncnn==1.0.20260526`: `CVE-2026-50144`), we deliberately document it here instead of shipping a second `*requirements*.txt` manifest that would trigger security alerts. If you must audit exact legacy SHA-256 hashes, install the legacy set **only inside a disposable, isolated Python 3.10 virtual environment or container** and run it **only on trusted, SHA-256-verified checkpoints** (`parity/paths.py:fetch()`):
+>
+> ```bash
+> pip install 'numpy<2' 'opencv-python<5' onnxruntime==1.23.0 pillow networkx shapely pytest \
+>   torch==2.1.1 torchvision==0.16.1 onnx==1.17.0 pnnx==20260526 ncnn==1.0.20260526
+> ```
+
+**pnnx is a pip package, not a binary you have to build.** `pip install pnnx` gives you both the Python module (`import pnnx`, used by the AOT script) and a `pnnx` console script in your active `venv/bin` (or `~/.local/bin/pnnx` for `--user` installs; invoked as a subprocess by the DBNet, OCR and cseg scripts). Override the binary path with `YAKU_PNNX` if yours lands elsewhere.
 
 ### The upstream clone
 

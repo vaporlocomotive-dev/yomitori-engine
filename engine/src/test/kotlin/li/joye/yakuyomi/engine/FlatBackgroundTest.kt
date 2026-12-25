@@ -463,6 +463,85 @@ class FlatBackgroundTest {
         assertNull(classify(semiTransparent))
     }
 
+    @Test fun contourMoatTier2WithOnlyBrightAntialiasOutliersDoesNotPreserveNonexistentDarkBorder() {
+        val w = 120
+        val h = 120
+        val strokes = IntArray(w * h) { 0xFF000000.toInt() }
+        val page = IntArray(w * h) { rgb(255, 255, 255) }
+        for (y in 40..79) {
+            for (x in listOf(48, 49, 50, 58, 59, 60, 68, 69, 70)) {
+                strokes[y * w + x] = 0xFFFFFFFF.toInt()
+                page[y * w + x] = rgb(0, 0, 0)
+            }
+        }
+        // Monochrome light-gray AA halo pixels (lum 232 >= 140) at 4..5px from strokes drop nearFraction below Tier 1
+        // while staying well within Tier 2, with zero dark border pixels anywhere in the moat.
+        for (y in 45..75) {
+            page[y * w + 43] = rgb(232, 232, 232)
+            page[y * w + 44] = rgb(232, 232, 232)
+        }
+        val moat = classifyContourMoatFlatBackground(
+            pageArgb = page,
+            allTextMask = strokes,
+            regionStrokeMask = strokes,
+            roiWidth = w,
+            roiHeight = h,
+            roiPageLeft = 0,
+            roiPageTop = 0,
+            pageWidth = w,
+            pageHeight = h,
+            coreLeft = 44,
+            coreTop = 36,
+            coreRight = 76,
+            coreBottom = 84,
+        )
+        assertNotNull(moat)
+        assertEquals(rgb(255, 255, 255), moat!!.background.color)
+        assertFalse(moat.preserveDarkBorderAtOuterHalo)
+    }
+
+    @Test fun dilatedMaskEvidenceAcceptsUniformWhiteBubbleWhenTightMaskMissesIsolatedStrokeButStillRejectsWall() {
+        val w = 120
+        val h = 120
+        val page = IntArray(w * h) { rgb(255, 255, 255) }
+        val tight = IntArray(w * h) { 0xFF000000.toInt() }
+        for (y in 44..72) {
+            for (x in 44..75) {
+                if (x % 4 == 0) {
+                    page[y * w + x] = rgb(0, 0, 0)
+                    tight[y * w + x] = 0xFFFFFFFF.toInt()
+                }
+            }
+        }
+        // Isolated bottom bar missed by tight segmentation, covered once dilated by radius=6.
+        for (y in 74..75) {
+            for (x in 48..70) {
+                page[y * w + x] = rgb(0, 0, 0)
+            }
+        }
+        val dilated = tight.copyOf()
+        dilateBinaryMask(dilated, w, h, 6)
+
+        val tightEvidence = FlatBackgroundEvidence(w, h).apply {
+            for (y in 0 until h) observeRow(y, page, tight, y * w)
+        }.classify()
+        assertNull("Unsegmented black stroke inside white bubble rejects tight evidence", tightEvidence)
+
+        val dilatedEvidence = FlatBackgroundEvidence(w, h).apply {
+            for (y in 0 until h) observeRow(y, page, dilated, y * w)
+        }.classify()
+        assertNotNull(dilatedEvidence)
+        assertEquals(rgb(255, 255, 255), dilatedEvidence!!.color)
+
+        // Adding a dark bubble wall along the outer collar (x = 1) must still reject.
+        val walled = page.copyOf()
+        for (y in 0 until h) walled[y * w + 1] = rgb(0, 0, 0)
+        val walledEvidence = FlatBackgroundEvidence(w, h).apply {
+            for (y in 0 until h) observeRow(y, walled, dilated, y * w)
+        }.classify()
+        assertNull("Dark bubble wall in collar must still fail closed", walledEvidence)
+    }
+
     private fun evidence(
         width: Int = 96,
         height: Int = 96,

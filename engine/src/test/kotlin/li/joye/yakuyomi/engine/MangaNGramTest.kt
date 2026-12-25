@@ -2,10 +2,12 @@ package li.joye.yakuyomi.engine
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 import kotlin.math.ln
 
 class MangaNGramTest {
@@ -27,7 +29,7 @@ class MangaNGramTest {
         return (sign or (exp shl 10) or ((mant + 0x1000) ushr 13)).toShort()
     }
 
-    private fun buildSyntheticMng3(): MangaNGram {
+    private fun buildSyntheticMng3Bytes(): ByteArray {
         // Vocab (1-based IDs): 1=BOS(\u0002), 2=EOS(\u0003), 3=あ, 4=り, 5=が, 6=と, 7=う, 8=か
         val vocab = intArrayOf(
             0x02,
@@ -84,8 +86,10 @@ class MangaNGramTest {
         for ((_, logp) in grams) buf.putShort(doubleToFp16Short(logp))
         for ((k, _) in contexts) buf.putLong(k)
         for ((_, logp) in contexts) buf.putShort(doubleToFp16Short(logp))
-        return MangaNGram.fromBytes(buf.array())
+        return buf.array()
     }
+
+    private fun buildSyntheticMng3(): MangaNGram = MangaNGram.fromBytes(buildSyntheticMng3Bytes())
 
     @Test
     fun visuallyGatedArbiterSubstitutesUncertainDakutenWhileKeepingConfidentTokens() {
@@ -120,6 +124,26 @@ class MangaNGramTest {
     fun rejectsMalformedMagicOrHeader() {
         assertThrows(IllegalArgumentException::class.java) {
             MangaNGram.fromBytes(ByteArray(32))
+        }
+    }
+
+    @Test
+    fun fromFileRejectsSymbolicLinks() {
+        val dir = Files.createTempDirectory("manga-ngram-symlink").toFile()
+        try {
+            val target = File(dir, "real.bin").apply { writeBytes(buildSyntheticMng3Bytes()) }
+            val link = File(dir, "link.bin")
+            val symlinkSupported = runCatching { Files.createSymbolicLink(link.toPath(), target.toPath()) }.isSuccess
+            assumeTrue("Filesystem does not allow creating symbolic links", symlinkSupported)
+
+            // Regular file succeeds
+            MangaNGram.fromFile(target)
+            // Symbolic link pointing to the same valid payload must be rejected
+            assertThrows(IllegalArgumentException::class.java) {
+                MangaNGram.fromFile(link)
+            }
+        } finally {
+            dir.deleteRecursively()
         }
     }
 

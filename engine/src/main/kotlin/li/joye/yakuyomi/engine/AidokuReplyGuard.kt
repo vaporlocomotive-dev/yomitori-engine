@@ -1,5 +1,6 @@
 package li.joye.yakuyomi.engine
 
+import java.util.Locale
 import kotlin.math.min
 
 /**
@@ -179,13 +180,22 @@ internal object AidokuReplyText {
         return KANA_MARK_REGEX.replace(text, "")
     }
 
+    private fun isKoreanTargetLanguage(target: String): Boolean {
+        val norm = target.trim().lowercase(Locale.ROOT)
+        return norm == "ko" ||
+            norm == "korean" ||
+            norm == "한국어" ||
+            norm == "kor" ||
+            norm.startsWith("ko-") ||
+            norm.startsWith("ko_")
+    }
+
     /**
      * Rejects Japanese prose re-punctuated by the provider when targeting Korean; exact copies,
      * short names, and quoted terms are preserved.
      */
     fun isUntranslatedJapaneseReply(source: String, translation: String, target: String): Boolean {
-        val normTarget = target.lowercase()
-        if (normTarget != "ko" && !normTarget.startsWith("ko-") && !normTarget.startsWith("ko_")) {
+        if (!isKoreanTargetLanguage(target)) {
             return false
         }
         if (source.trim() == translation.trim()) return false

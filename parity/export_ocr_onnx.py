@@ -21,6 +21,7 @@ ckpt + alphabet 包成 ocr-ctc.zip 發（_MODEL_MAPPING['archive']）。
   python3 parity/export_ocr_onnx.py
 """
 import importlib.util
+import inspect
 import os
 import sys
 import types
@@ -118,11 +119,18 @@ def main():
         cl, cv = model(dummy)
     print(f"forward OK: char_logits{tuple(cl.shape)} color{tuple(cv.shape)}  (T per 256px = {cl.shape[1]})")
 
+    # PyTorch >= 2.9 defaults to dynamo=True (requiring onnxscript and defaulting external_data=True).
+    # Keep the single-file TorchScript opset-17 export across both torch 2.16+ and legacy torch 2.1.1.
+    export_kwargs = {}
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
     torch.onnx.export(
         model, dummy, OUT,
         input_names=["image"], output_names=["char_logits", "color"],
         dynamic_axes={"image": {0: "N", 3: "W"}, "char_logits": {0: "N", 1: "T"}, "color": {0: "N", 1: "T"}},
         opset_version=17, do_constant_folding=True,
+        **export_kwargs,
     )
     print(f"exported → {OUT}（{os.path.getsize(OUT):,} B）")
     print(f"  sha256 {sha256_of(OUT)}")

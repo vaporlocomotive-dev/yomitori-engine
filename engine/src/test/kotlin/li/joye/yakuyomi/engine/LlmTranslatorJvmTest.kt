@@ -537,6 +537,148 @@ class LlmTranslatorJvmTest {
         }
     }
 
+    @Test
+    fun translatorAndModelsNeverFollowRedirectsOrForwardCredentials(): Unit = runBlocking {
+        val targetHit = AtomicBoolean(false)
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { target ->
+            val targetUrl = "http://127.0.0.1:${target.localPort}/stolen"
+            val targetThread = thread(isDaemon = true) {
+                runCatching {
+                    target.soTimeout = 1_500
+                    target.accept().use {
+                        targetHit.set(true)
+                    }
+                }
+            }
+            try {
+                // 1. LlmTranslator must not follow 302 redirects
+                ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { redirector ->
+                    val redirThread = thread(isDaemon = true) {
+                        runCatching {
+                            redirector.soTimeout = SOCKET_TIMEOUT_MS
+                            redirector.accept().use { socket ->
+                                val reader = socket.getInputStream().bufferedReader()
+                                while (!reader.readLine().isNullOrEmpty()) { }
+                                val resp = "HTTP/1.1 302 Found\r\nLocation: $targetUrl\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                socket.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                                socket.getOutputStream().flush()
+                            }
+                        }
+                    }
+                    val cfg = TranslatorConfig(
+                        provider = "custom",
+                        apiBase = "http://127.0.0.1:${redirector.localPort}/v1/chat/completions",
+                        model = "synthetic-model",
+                    )
+                    val result = LlmTranslator("secret-bearer-token", cfg).use { translator ->
+                        withTimeout(CALL_DEADLINE_MS) { translator.translateDetailed(listOf("一行目")) }
+                    }
+                    redirThread.join(SERVER_DEADLINE_MS)
+                    assertEquals("HTTP 302", result.error)
+                    assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.HTTP_REQUEST), result.failure)
+                    assertFalse("LlmTranslator must never follow redirects", targetHit.get())
+                }
+
+                // 2. LlmModels must refuse redirects even if caller injects a redirecting OkHttpClient
+                ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { redirector ->
+                    val redirThread = thread(isDaemon = true) {
+                        runCatching {
+                            redirector.soTimeout = SOCKET_TIMEOUT_MS
+                            redirector.accept().use { socket ->
+                                val reader = socket.getInputStream().bufferedReader()
+                                while (!reader.readLine().isNullOrEmpty()) { }
+                                val resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: $targetUrl\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                socket.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                                socket.getOutputStream().flush()
+                            }
+                        }
+                    }
+                    val redirectingClient = OkHttpClient.Builder()
+                        .followRedirects(true)
+                        .followSslRedirects(true)
+                        .build()
+                    try {
+                        val listResult = withTimeout(CALL_DEADLINE_MS) {
+                            LlmModels.listDetailed(
+                                "http://127.0.0.1:${redirector.localPort}/v1/models",
+                                ModelSource.OPENAI,
+                                "secret-bearer-token",
+                                redirectingClient,
+                            )
+                        }
+                        redirThread.join(SERVER_DEADLINE_MS)
+                        assertTrue(listResult.models.isEmpty())
+                        assertFalse("LlmModels must never follow redirects", targetHit.get())
+                    } finally {
+                        redirectingClient.dispatcher.executorService.shutdownNow()
+                        redirectingClient.connectionPool.evictAll()
+                    }
+                }
+            } finally {
+                target.close()
+                targetThread.join(SERVER_DEADLINE_MS)
+            }
+        }
+    }
+
+    @Test
+    fun modelDiscoveryRejectsControlCharsOversizedIdsAndCapsModelCount(): Unit = runBlocking {
+        val invalidOnly = """{"data":[{"id":"bad\nid"},{"id":"${"x".repeat(300)}"}]}"""
+        val invalidResult = fetchModels(ModelSource.OPENAI, invalidOnly)
+        assertEquals(FailureKind.INVALID_RESPONSE, invalidResult.failure)
+        assertTrue(invalidResult.models.isEmpty())
+
+        val mixed = """{"data":[{"id":"good-1"},{"id":"bad\u0007id"},{"id":"good-2"}]}"""
+        val mixedResult = fetchModels(ModelSource.OPENAI, mixed)
+        assertNull(mixedResult.failure)
+        assertEquals(listOf("good-1", "good-2"), mixedResult.models.map { it.id })
+
+        val manyEntries = (1..4200).joinToString(prefix = """{"data":[""", postfix = "]}") {
+            """{"id":"m$it"}"""
+        }
+        val cappedResult = fetchModels(ModelSource.OPENAI, manyEntries)
+        assertNull(cappedResult.failure)
+        assertEquals(4096, cappedResult.models.size)
+    }
+
+    @Test
+    fun translatorRejectsOversizedStreamingChunkedResponse(): Unit = runBlocking {
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
+            val worker = thread(isDaemon = true) {
+                runCatching {
+                    server.soTimeout = SOCKET_TIMEOUT_MS
+                    server.accept().use { socket ->
+                        val reader = socket.getInputStream().bufferedReader()
+                        while (!reader.readLine().isNullOrEmpty()) { }
+                        val out = socket.getOutputStream()
+                        out.write(
+                            ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                                .toByteArray(Charsets.US_ASCII),
+                        )
+                        val chunk = "data: " + "a".repeat(8180) + "\n\n"
+                        val chunkHeader = "${chunk.length.toString(16)}\r\n"
+                        val chunkBytes = (chunkHeader + chunk + "\r\n").toByteArray(Charsets.US_ASCII)
+                        repeat(160) {
+                            out.write(chunkBytes)
+                            out.flush()
+                        }
+                    }
+                }
+            }
+            val cfg = TranslatorConfig(
+                provider = "custom",
+                apiBase = "http://127.0.0.1:${server.localPort}/v1/chat/completions",
+                model = "synthetic-model",
+            )
+            val result = LlmTranslator("", cfg).use { translator ->
+                withTimeout(CALL_DEADLINE_MS) { translator.translateDetailed(listOf("一行目")) }
+            }
+            worker.join(SERVER_DEADLINE_MS)
+            assertEquals("HTTP response exceeds 1 MiB", result.error)
+            assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.INVALID_RESPONSE), result.failure)
+        }
+    }
+
     private class LoopbackServer(private val replies: List<Pair<Int, String>>) : AutoCloseable {
         private val listener = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
         private val activeSocket = AtomicReference<Socket?>()

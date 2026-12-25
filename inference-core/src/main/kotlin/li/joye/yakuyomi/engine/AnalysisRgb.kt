@@ -50,11 +50,17 @@ class AnalysisRgb private constructor(
          * checkActive may throw cancellation; it runs before scan tiles and before/after copying.
          * It is deliberately not retained after acquire returns. No source mutation or caching.
          */
-        fun acquire(source: Bitmap, checkActive: () -> Unit = {}): AnalysisRgb {
+        fun acquire(source: Bitmap, checkActive: () -> Unit = {}): AnalysisRgb =
+            acquire(source, Long.MAX_VALUE, checkActive)
+
+        fun acquire(source: Bitmap, maxPixels: Long, checkActive: () -> Unit = {}): AnalysisRgb {
+            require(maxPixels > 0L) { "RGB analysis pixel budget must be positive" }
             check(!source.isRecycled) { "RGB analysis source is recycled" }
             checkActive()
             if (!source.hasAlpha()) return AnalysisRgb(source, false)
             if (!hasTransparency(source, checkActive)) return AnalysisRgb(source, false)
+
+            requirePixelBudget(source.width, source.height, maxPixels)
 
             // Check arithmetic before a potentially large new bitmap allocation. This overflow
             // guard is not a memory budget; actual transparency needs another four bytes per pixel.
@@ -76,6 +82,12 @@ class AnalysisRgb private constructor(
             } finally {
                 if (!transferred) opaque.recycle()
             }
+        }
+
+        internal fun requirePixelBudget(width: Int, height: Int, maxPixels: Long) {
+            require(maxPixels > 0L) { "RGB analysis pixel budget must be positive" }
+            require(width > 0 && height > 0) { "RGB analysis source dimensions must be positive" }
+            require(width.toLong() * height.toLong() <= maxPixels) { "RGB analysis source exceeds pixel budget" }
         }
 
         private fun hasTransparency(source: Bitmap, checkActive: () -> Unit): Boolean {
